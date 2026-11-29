@@ -19,12 +19,17 @@ fi
 mkdir -p "$HOME/.config"
 link_file "$DOTFILES/yazi" "$HOME/.config/yazi"
 # Note: `ya pkg install` re-fetches and redeploys everything, so skip it
-# unless a package from package.toml is missing.
-missing=$(sed -n 's/^use = "\(.*\)"/\1/p' "$DOTFILES/yazi/package.toml" |
+# unless package.toml changed since the last install (e.g. a rev bump pulled
+# from another machine) or a package from it is missing.
+pkgs="$DOTFILES/yazi/package.toml"
+stamp="$DOTFILES/yazi/plugins/.package.toml"
+missing=$(sed -n 's/^use = "\(.*\)"/\1/p' "$pkgs" |
   while read -r use; do
     name=${use##*[/:]}
     name=${name%.yazi}
     [ -d "$DOTFILES/yazi/plugins/$name.yazi" ] ||
       [ -d "$DOTFILES/yazi/flavors/$name.yazi" ] || echo "$use"
   done)
-test -z "$missing" || (set -x; ya pkg install)
+if [ -n "$missing" ] || ! cmp -s "$pkgs" "$stamp"; then
+  (set -x; ya pkg install) && cp "$pkgs" "$stamp"
+fi

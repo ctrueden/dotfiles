@@ -91,6 +91,11 @@ if [ -d "$DOTFILES" ]; then
   heading "Installing packages from the manifest"
   "$DOTFILES/bin/system/pack" install
   tally
+
+  # Note: This deploys yazi plugin revs bumped in package.toml, if any;
+  # it prints nothing otherwise. Plugin upgrades are a manual `ya pkg upgrade`.
+  "$DOTFILES/configure/yazi"
+  tally
 fi
 
 if [ "$(uname)" = Darwin ] && has fixapps; then
