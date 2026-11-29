@@ -18,4 +18,13 @@ if [ -d "$HOME/.config/yazi" ] && [ ! -h "$HOME/.config/yazi" ]; then
 fi
 mkdir -p "$HOME/.config"
 link_file "$DOTFILES/yazi" "$HOME/.config/yazi"
-(set -x; ya pkg install)
+# Note: `ya pkg install` re-fetches and redeploys everything, so skip it
+# unless a package from package.toml is missing.
+missing=$(sed -n 's/^use = "\(.*\)"/\1/p' "$DOTFILES/yazi/package.toml" |
+  while read -r use; do
+    name=${use##*[/:]}
+    name=${name%.yazi}
+    [ -d "$DOTFILES/yazi/plugins/$name.yazi" ] ||
+      [ -d "$DOTFILES/yazi/flavors/$name.yazi" ] || echo "$use"
+  done)
+test -z "$missing" || (set -x; ya pkg install)
