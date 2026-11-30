@@ -217,7 +217,7 @@ cask:logseq-og | flatpak:com.logseq.Logseq  gui
 cask:discord | winget:Discord.Discord  gui
 cask:zulip | winget:Zulip.Zulip  gui
 cask:nextcloud | apt:nextcloud-desktop | winget:Nextcloud.NextcloudDesktop  gui  # My Nextcloud only works with Wireguard.
-cask:zoom | winget:Zoom.Zoom | flatpak:us.zoom.Zoom  gui
+cask:zoom | winget:Zoom.Zoom | flatpak:us.zoom.Zoom  gui  replaces=snap:zoom-client
 apt|brew:wireguard-tools | winget:WireGuard.WireGuard
 apt:winehq-devel  repo=winehq  gui  # The default wine.
 apt:wine-stable  repo=winehq  gui  # In /opt/wine-stable, for when devel breaks.
