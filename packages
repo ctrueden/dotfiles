@@ -157,6 +157,7 @@ apt:libtiff-tools | brew|scoop:libtiff
 brew|scoop:exiftool | apt:libimage-exiftool-perl
 brew:media-info | apt|scoop:mediainfo
 #npm:svg-term-cli  # Unmaintained since 2018.
+uv:twhy  python=3.13
 apt|cask:gimp | winget:GIMP.GIMP.3  gui
 cask:kid3 | apt:kid3-qt | winget:KDE.Kid3  gui
 cask:musicbrainz-picard | apt:picard | winget:MusicBrainz.Picard  gui
