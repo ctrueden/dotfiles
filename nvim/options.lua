@@ -138,7 +138,7 @@ vim.api.nvim_set_hl(0, "LeadingTabSpaceMix", { bg = "lightgreen" })
 vim.fn.matchadd("LeadingTabSpaceMix", [[^\s*\(\t \)\|\( \t\)\s*]])
 
 -- Toggle terminal background transparency
-local transparent = true
+local transparent = false
 local function apply_transparency()
 	if transparent then
 		vim.api.nvim_set_hl(0, "Normal", { bg = "NONE", ctermbg = "NONE" })
