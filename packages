@@ -159,9 +159,9 @@ brew:media-info | apt|scoop:mediainfo
 #npm:svg-term-cli  # Unmaintained since 2018.
 uv:twhy  python=3.13
 apt|cask:gimp | winget:GIMP.GIMP.3  gui
-cask:kid3 | apt:kid3-qt | winget:KDE.Kid3  gui
+cask:kid3 | apt:kid3-qt | scoop:extras/kid3  gui
 cask:musicbrainz-picard | apt:picard | winget:MusicBrainz.Picard  gui
-cask|apt:meshlab | winget:CNR-ISTI.MeshLab  gui
+cask|apt:meshlab | winget:CNRISTI.MeshLab  gui
 
 [ai]  # agentic coding assistants
 cask|scoop|custom:claude-code
