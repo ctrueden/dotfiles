@@ -230,6 +230,7 @@ flatpak:org.prismlauncher.PrismLauncher  gui  # Minecraft Java
 flatpak:org.citra_emu.citra  gui  # Nintendo 3DS
 flatpak:org.vinegarhq.Sober  gui  # Roblox
 apt:retroarch  ppa=libretro/stable  gui
+flatpak:io.itch.itch  gui
 
 [system]  # hardware and network utilities
 apt:lm-sensors
