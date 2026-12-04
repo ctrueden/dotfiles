@@ -3,6 +3,9 @@
 [code/training/AQLM_2016]
 checkout = git clone git@gist.github.com:8216dcf605cf1ebdd12f AQLM_2016
 
+[code/training/fiji-software-stack]
+checkout = git clone git@github.com:fiji/fiji-software-stack
+
 [code/training/i2k-2020-pyimagej]
 checkout = git clone git@github.com:imagej/i2k-2020-pyimagej
 

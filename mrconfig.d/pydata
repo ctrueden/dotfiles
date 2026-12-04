@@ -5,3 +5,6 @@ checkout = git clone git@github.com:numpy/numpy
 
 [code/pydata/scipy]
 checkout = git clone git@github.com:scipy/scipy
+
+[code/pydata/twhy]
+checkout = git clone git@github.com:jason-weirather/twhy

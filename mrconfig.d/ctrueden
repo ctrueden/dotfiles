@@ -12,6 +12,9 @@ checkout = git clone git@github.com:ctrueden/finite-state-machines
 [code/ctrueden/fixbe]
 checkout = git clone git@github.com:ctrueden/fixbe
 
+[code/ctrueden/full-attack]
+checkout = git clone git@github.com:ctrueden/full-attack
+
 [code/ctrueden/game-of-life]
 checkout = git clone git@github.com:ctrueden/game-of-life
 
