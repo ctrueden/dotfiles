@@ -31,7 +31,8 @@ _progress "zpm"
 
 # --== zpm ==--
 
-if [[ ! -f ~/.zpm/zpm.zsh ]]; then
+ZPM_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/zsh/plugins/@zpm"
+if [[ ! -f "$ZPM_DIR/zpm.zsh" ]]; then
 	test "$DEBUG" && echo "[zshrc] Installing zpm..."
 	GIT=$(command -v git)
 	test -x "$GIT" || GIT=/usr/bin/git
@@ -42,10 +43,10 @@ if [[ ! -f ~/.zpm/zpm.zsh ]]; then
 		echo "[ERROR] No git executable found. Cannot install zpm."
 		exit 1
 	}
-	$GIT clone --recursive https://github.com/zpm-zsh/zpm ~/.zpm
+	$GIT clone --recursive https://github.com/zpm-zsh/zpm "$ZPM_DIR"
 fi
 
-source ~/.zpm/zpm.zsh
+source "$ZPM_DIR/zpm.zsh"
 _progress oh-my-zsh
 
 # --== oh-my-zsh ==--

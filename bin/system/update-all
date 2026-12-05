@@ -45,7 +45,7 @@ fi
 # deletes the cache, then does "exec zsh" to rebuild it, which would leave
 # this script waiting on a new interactive shell. So @zpm-clean is replaced
 # with one that only deletes the cache; the next shell rebuilds it.
-if [ -f "$HOME/.zpm/zpm.zsh" ] && has zsh
+if [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/plugins/@zpm/zpm.zsh" ] && has zsh
 then
   heading "Updating zsh plugins"
   BYOBU_DISABLE=1 zsh -ic '
