@@ -231,6 +231,7 @@ commands.bash defines `ll`, which the rest builds on.
 - **ruby.sh** - Ruby environment
 - **rust.sh** - Rust/cargo configuration
 - **stderred.sh** - Color stderr output
+- **view.sh** - `v` (view) and `e` (edit) wrappers resolving shell functions for bin/files/v
 - **vim.sh** - Vim aliases and configuration
 - **xterm.sh/bash/zsh** - Xterm configuration
 - **zmv.zsh** - Mass file renaming

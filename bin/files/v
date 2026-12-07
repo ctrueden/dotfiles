@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+
+#
+# v - view things in the terminal, choosing a viewer by type
+# e - edit things in the terminal, choosing an editor by type
+#     (the e script runs this one with V_EDIT set)
+#
+# Arguments may be files, directories, URLs, commands on the PATH,
+# or file:line locations as printed by grep -n and compilers.
+#
+
+name=v mode=view
+test -z "$V_EDIT" || name=e mode=edit
+unset V_EDIT
+
+bat=bat
+command -v "$bat" >/dev/null || bat=batcat
+editor=${VISUAL:-${EDITOR:-vi}}
+
+xxd_color=
+xxd -R always /dev/null >/dev/null 2>&1 && xxd_color='-R always'
+
+status=0
+fail() { >&2 echo "[$name] $*"; status=1; }
+
+# Set path, line, mime and kind for the given argument.
+classify() {
+  path=$1 line='' mime='' from_path=''
+  case "$path" in
+    *://*|*.zarr|*.zarr/) kind=visual; return ;;
+  esac
+  if test ! -e "$path"; then
+    local cmd
+    if { [[ $path =~ ^(.+):([0-9]+):[0-9]+:?$ ]] || [[ $path =~ ^(.+):([0-9]+):?$ ]]; } &&
+      test -f "${BASH_REMATCH[1]}"; then
+      path=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]}
+    elif [[ $path != */* ]] && cmd=$(type -P -- "$path") && test -f "$cmd"; then
+      path=$cmd from_path=1
+    else
+      kind=new; return
+    fi
+  fi
+  if test -d "$path"; then kind=dir; return; fi
+  mime=$(file -b --mime-type -- "$path" | head -n1)
+  case "$mime" in
+    image/*|application/pdf) kind=visual ;;
+    audio/*|video/*) kind=media ;;
+    application/json) kind=json ;;
+    application/vnd.sqlite3|application/x-sqlite3) kind=sqlite ;;
+    application/zip|application/java-archive|application/x-tar) kind=archive ;;
+    application/x-7z-compressed|application/x-rar|application/vnd.rar|application/x-iso9660-image) kind=archive ;;
+    application/gzip|application/x-gzip|application/x-bzip2|application/x-xz|application/zstd|application/x-lzma)
+      case "$path" in
+        *.tar.*|*.tgz|*.tbz|*.tbz2|*.txz|*.tzst) kind=archive ;;
+        *) kind=compressed ;;
+      esac ;;
+    text/*|inode/x-empty) kind=text ;;
+    *)
+      if test "$(file -b --mime-encoding -- "$path" | head -n1)" = binary
+      then kind=binary
+      else kind=text
+      fi ;;
+  esac
+  if test "$kind" = text; then
+    case "$path" in *.json) kind=json ;; esac
+  fi
+}
+
+# Note: some tools take many paths at once, so consecutive arguments
+# bound for the same one share a single invocation.
+pending=()
+tool=
+flush() {
+  test ${#pending[@]} -gt 0 || return 0
+  case "$tool" in
+    bat) "$bat" -- "${pending[@]}" || status=$? ;;
+    yazi) yazi -- "${pending[@]}" || status=$? ;;
+    editor) $editor -- "${pending[@]}" || status=$? ;;
+  esac
+  pending=()
+}
+queue() {
+  test "$1" = "$tool" || flush
+  tool=$1
+  pending+=("$path")
+}
+single() {
+  flush
+  tool=
+}
+
+view_one() {
+  case "$kind" in
+    text|new)
+      if test "$line"; then
+        single
+        # Note: +3 skips bat's header; -j.3 shows some lines above the match.
+        "$bat" -H "$line" --pager "less -RX -j.3 +$((line + 3))g" -- "$path" || status=$?
+      else
+        queue bat
+      fi ;;
+    dir) queue yazi ;;
+    visual) single; twhy "$path" || status=$? ;;
+    json)
+      single
+      local pretty
+      if pretty=$(jq . -- "$path" 2>/dev/null); then
+        printf '%s\n' "$pretty" | "$bat" -l json --file-name "$path" || status=$?
+      else
+        "$bat" -- "$path" || status=$?
+      fi ;;
+    archive)
+      single
+      case "$mime" in
+        application/zip|application/java-archive) unzip -l -- "$path" ;;
+        *) tar tvf "$path" ;;
+      esac | "$bat" -l log --file-name "$path" || status=$? ;;
+    compressed)
+      single
+      local unpack
+      case "$mime" in
+        *bzip2) unpack=bzip2 ;;
+        *xz|*lzma) unpack=xz ;;
+        *zstd) unpack=zstd ;;
+        *) unpack=gzip ;;
+      esac
+      "$unpack" -dc -- "$path" | "$bat" --file-name "${path%.*}" || status=$? ;;
+    media)
+      single
+      if command -v mediainfo >/dev/null
+      then mediainfo -- "$path"
+      else ffprobe -hide_banner -- "$path" 2>&1
+      fi | "$bat" -l yaml --file-name "$path" || status=$? ;;
+    sqlite)
+      single
+      sqlite3 -readonly "$path" .schema | "$bat" -l sql --file-name "$path" || status=$? ;;
+    binary)
+      single
+      # shellcheck disable=SC2086
+      xxd $xxd_color -- "$path" | "$bat" --file-name "$path" || status=$? ;;
+  esac
+}
+
+edit_one() {
+  case "$kind" in
+    text|new|json)
+      if test "$line"; then
+        single
+        $editor +"$line" -- "$path" || status=$?
+      else
+        queue editor
+      fi ;;
+    dir) queue yazi ;;
+    archive|compressed)
+      # Note: vim's zip, tar and gzip plugins edit these in place.
+      case "$mime" in
+        application/x-7z-compressed|application/x-rar|application/vnd.rar|application/x-iso9660-image)
+          fail "no terminal editor for $mime: $path" ;;
+        *) queue editor ;;
+      esac ;;
+    sqlite) single; sqlite3 "$path" || status=$? ;;
+    binary)
+      single
+      test -z "$from_path" || { fail "refusing to hex edit command: $path"; return; }
+      case "$editor" in
+        *vim|*vi)
+          $editor -b \
+            -c 'silent %!xxd' -c 'set ft=xxd nomodified' \
+            -c 'autocmd BufWritePre <buffer> silent %!xxd -r' \
+            -c 'autocmd BufWritePost <buffer> silent %!xxd' \
+            -c 'autocmd BufWritePost <buffer> set nomodified' \
+            -- "$path" || status=$? ;;
+        *) fail "no hex editing with $editor: $path" ;;
+      esac ;;
+    *) fail "no terminal editor for ${mime:-$kind}: $path" ;;
+  esac
+}
+
+if test $# -eq 0; then
+  test "$mode" = view && exec "$bat"
+  exec $editor
+fi
+
+for arg in "$@"; do
+  classify "$arg"
+  "${mode}_one"
+done
+flush
+exit $status
