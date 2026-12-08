@@ -6,6 +6,7 @@
 """mrcu — mr cleanup: analyze and triage git branches across all mr-tracked repos."""
 
 import argparse
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -55,6 +56,8 @@ class Branch:
     gone: bool                # upstream was deleted remotely
     is_mainline: bool
     triage: Optional[Triage] = None
+    note: Optional[str] = None          # extra context for the WIP report
+    remote_label: Optional[str] = None  # upstream that git cannot track (e.g. a URL)
 
 
 @dataclass
@@ -149,13 +152,16 @@ def parse_branches(path: Path, mainline: Optional[str]) -> tuple[list[Branch], O
     return branches, detached
 
 
-def get_active_branches(path: Path) -> set[str]:
-    """Return names of all branches checked out in any worktree (main or linked)."""
+def get_active_branches(path: Path) -> dict[str, Path]:
+    """Map each branch checked out in any worktree (main or linked) to its worktree."""
     out = git_out(path, "worktree", "list", "--porcelain")
-    active: set[str] = set()
+    active: dict[str, Path] = {}
+    wt: Optional[Path] = None
     for line in out.splitlines():
-        if line.startswith("branch refs/heads/"):
-            active.add(line[len("branch refs/heads/"):])
+        if line.startswith("worktree "):
+            wt = Path(line[len("worktree "):])
+        elif line.startswith("branch refs/heads/") and wt is not None:
+            active[line[len("branch refs/heads/"):]] = wt
     return active
 
 
@@ -172,7 +178,7 @@ def _rename_triage(path: Path, old_name: str, new_ref: str, label: str) -> Optio
 
 
 def triage_gone(path: Path, branch: Branch, mainline: Optional[str],
-                active_branches: set[str]) -> Triage:
+                active_branches: dict[str, Path]) -> Triage:
     """Classify a gone-upstream branch and return a recommendation."""
 
     def is_wip(commit_line: str) -> bool:
@@ -281,6 +287,180 @@ def triage_gone(path: Path, branch: Branch, mainline: Optional[str],
         reason=f"{len(unique)} non-WIP commit(s), no merge reference found",
     )
 
+# Reflog actions that mean a commit was made (not merely fetched) in this clone.
+AUTHORING_ACTIONS = ("commit", "cherry-pick", "revert", "am", "rebase", "merge", "pull")
+
+
+def _reset_command(path: Path, branch: Branch, target: str,
+                   active_branches: dict[str, Path]) -> list[str]:
+    """Command to move a branch to target without losing uncommitted work."""
+    wt = active_branches.get(branch.name)
+    if wt is None:
+        return ["git", "branch", "-f", branch.name, target]
+    if wt.resolve() == path.resolve():
+        return ["git", "reset", "--keep", target]
+    return ["git", "-C", str(wt), "reset", "--keep", target]
+
+
+def _authored_here(path: Path, branch: str, commits: set[str]) -> bool:
+    """True if the branch reflog shows any of the given commits being created locally."""
+    for line in git_out(path, "reflog", "--format=%H %gs", f"refs/heads/{branch}").splitlines():
+        sha, _, subject = line.partition(" ")
+        if sha not in commits:
+            continue
+        if subject.startswith(AUTHORING_ACTIONS) and "fast-forward" not in subject.lower():
+            return True
+    return False
+
+
+def _is_import(subject: str, remotes: list[str]) -> bool:
+    """True if a branch reflog entry records receiving commits from elsewhere."""
+    remote_prefixes = ("refs/remotes/", *(f"{r}/" for r in remotes))
+    m = re.match(r"(?:branch: Created from|reset: moving to) (\S+)", subject)
+    if m and (m.group(1).startswith(remote_prefixes)
+              or re.search(r"@\{u(pstream)?\}$", m.group(1))):
+        return True
+    return subject.startswith(("clone", "fetch")) or "fast-forward" in subject.lower()
+
+
+def _amended_side(path: Path, local: str, remote: str) -> Optional[str]:
+    """If both sides hold the same commits by subject, say which side is newer."""
+    def side(a: str, b: str) -> tuple[list[str], int]:
+        lines = git_out(path, "log", "--format=%ct %s", f"{b}..{a}").splitlines()
+        subjects = sorted(l.split(" ", 1)[1] if " " in l else "" for l in lines)
+        return subjects, max((int(l.split(" ", 1)[0]) for l in lines), default=0)
+    local_subj, local_time = side(local, remote)
+    remote_subj, remote_time = side(remote, local)
+    if not local_subj or local_subj != remote_subj:
+        return None
+    return "remote" if remote_time > local_time else "local"
+
+
+def triage_tracked(path: Path, branch: Branch, upstream: str,
+                   active_branches: dict[str, Path]) -> None:
+    """Classify a branch whose upstream has commits it lacks or vice versa."""
+    ref = f"refs/remotes/{upstream}"
+    if not git_out(path, "rev-parse", "--verify", "-q", ref):
+        return
+
+    local = git_out(path, "rev-list", f"{ref}..refs/heads/{branch.name}").splitlines()
+    local_set = set(local)
+
+    # Every local commit already upstream in some form (e.g. applied by a maintainer).
+    cherry = git_out(path, "cherry", ref, f"refs/heads/{branch.name}").splitlines()
+    if cherry and all(l.startswith("-") for l in cherry):
+        branch.triage = Triage(
+            confidence=Confidence.SAFE,
+            command=_reset_command(path, branch, upstream, active_branches),
+            reason=f"all {len(cherry)} local commit(s) already upstream (patch-equivalent)",
+        )
+        return
+
+    # A tip that arrived from upstream (via clone, fast-forward or reset), with
+    # no local-only commit created here, is a stale copy of a rewritten upstream.
+    if not _authored_here(path, branch.name, local_set):
+        tip = git_out(path, "rev-parse", f"refs/heads/{branch.name}")
+        my_name = git_out(path, "config", "user.name")
+        my_email = git_out(path, "config", "user.email")
+        idents = git_out(path, "log", "--format=%an\t%ae\t%cn\t%ce",
+                         f"{ref}..refs/heads/{branch.name}").splitlines()
+        mine = sum(
+            1 for l in idents
+            if (my_name and my_name in l.split("\t")[0::2])
+            or (my_email and my_email in l.split("\t")[1::2])
+        )
+        old_tips = git_out(path, "reflog", "--format=%H %gs", ref).splitlines()
+        remotes = git_out(path, "remote").splitlines()
+        imported = any(
+            l.split(" ", 1)[0] == tip and "update by push" not in l for l in old_tips
+        ) or any(
+            sha == tip and _is_import(subject, remotes)
+            for sha, _, subject in (l.partition(" ") for l in git_out(
+                path, "reflog", "--format=%H %gs", f"refs/heads/{branch.name}").splitlines())
+        )
+        if imported or not mine:
+            forced = any("forced-update" in l for l in old_tips)
+            why = "upstream force-pushed; " if forced else ""
+            why += "local tip came from upstream" if imported \
+                else f"none of the {len(local)} local-only commit(s) were made here"
+            if mine:
+                why += f"; {mine} dropped commit(s) are yours"
+            branch.triage = Triage(
+                confidence=Confidence.SAFE if imported and not mine else Confidence.LIKELY,
+                command=_reset_command(path, branch, upstream, active_branches),
+                reason=f"stale copy of rewritten upstream: {why}",
+            )
+            return
+
+    # The local-only commits are ours: describe what to do with them.
+    notes: list[str] = []
+    if branch.behind:
+        amended = _amended_side(path, f"refs/heads/{branch.name}", ref)
+        if amended == "remote":
+            branch.triage = Triage(
+                confidence=Confidence.LIKELY,
+                command=_reset_command(path, branch, upstream, active_branches),
+                reason="local commit(s) superseded by newer amended version(s) upstream",
+            )
+            return
+        if amended == "local":
+            notes.append("amended since push; force-push needed")
+        else:
+            clean = git(path, "merge-tree", "--write-tree", "--quiet",
+                        ref, f"refs/heads/{branch.name}").returncode == 0
+            notes.append("unpushed; rebases cleanly" if clean else "unpushed; rebase conflicts")
+    if branch.is_mainline:
+        tip = git_out(path, "rev-parse", f"refs/heads/{branch.name}")
+        others = [b for b in git_out(path, "for-each-ref", "--format=%(refname:short)",
+                                     "--contains", tip, "refs/heads").splitlines()
+                  if b != branch.name]
+        if others:
+            notes.append(f"unpushed commits also on {', '.join(others)}")
+    branch.note = "; ".join(notes) or None
+
+
+def _short_url(url: str) -> str:
+    """Abbreviate a remote URL like git@github.com:org/repo.git to org/repo."""
+    url = re.sub(r"^(\w+://)?([^@/]+@)?[^:/]+[:/]", "", url)
+    return url.removesuffix(".git").removesuffix("/")
+
+
+def describe_untracked(path: Path, branch: Branch,
+                       active_branches: dict[str, Path]) -> None:
+    """Explain a branch with no remote-tracking upstream."""
+    notes: list[str] = []
+
+    # gh pr checkout of a fork PR records a URL as the remote; git cannot track it.
+    remote = git_out(path, "config", f"branch.{branch.name}.remote")
+    merge = git_out(path, "config", f"branch.{branch.name}.merge")
+    if remote and merge:
+        remote_names = set(git_out(path, "remote").splitlines())
+        where = remote if remote in remote_names else _short_url(remote)
+        branch.remote_label = f"{where}:{merge.removeprefix('refs/heads/')}"
+
+    # A branch created by fetching a pull request ref directly.
+    for subject in git_out(path, "reflog", "--format=%gs",
+                           f"refs/heads/{branch.name}").splitlines():
+        m = re.search(r"\bfetch\b.*?(\S+) pull/(\d+)/head:", subject)
+        if m:
+            notes.append(f"PR #{m.group(2)} from {m.group(1)}")
+            break
+
+    unique = int(git_out(path, "rev-list", "--count", f"refs/heads/{branch.name}",
+                         "--not", "--remotes") or 0)
+    if unique:
+        notes.append(f"{unique} commit(s) on no remote")
+    elif not branch.is_mainline and branch.name not in active_branches:
+        branch.triage = Triage(
+            confidence=Confidence.LIKELY,
+            command=["git", "branch", "-D", branch.name],
+            reason="no upstream, but every commit exists on some remote branch",
+        )
+        return
+    else:
+        notes.append("all commits on some remote")
+    branch.note = "; ".join(notes) or None
+
 
 def analyze(path: Path) -> Optional[Repo]:
     if not (path / ".git").is_dir():
@@ -298,6 +478,10 @@ def analyze(path: Path) -> Optional[Repo]:
     for b in branches:
         if b.gone:
             b.triage = triage_gone(path, b, mainline, active_branches)
+        elif b.upstream and b.ahead:
+            triage_tracked(path, b, b.upstream, active_branches)
+        elif not b.upstream:
+            describe_untracked(path, b, active_branches)
 
     return Repo(
         path=path,
@@ -317,7 +501,7 @@ def execute_triage(repo: Repo, min_confidence: Confidence) -> None:
     min_idx = order.index(min_confidence)
 
     for branch in repo.branches:
-        if not branch.gone or not branch.triage:
+        if not branch.triage:
             continue
         t = branch.triage
         if order.index(t.confidence) > min_idx:
@@ -368,11 +552,11 @@ def print_report(repos: list[Repo]) -> None:
     clean = 0
 
     for repo in repos:
-        has_gone = False
+        has_triage = False
         for b in repo.branches:
-            if not b.gone:
+            if not b.triage:
                 continue
-            has_gone = True
+            has_triage = True
             t = b.triage
             if t and t.command == ["master-to-main"]:
                 renames.append((repo, b))
@@ -388,11 +572,11 @@ def print_report(repos: list[Repo]) -> None:
             or repo.untracked
             or repo.stash_count > 0
             or repo.detached_head is not None
-            or any(not b.gone for b in repo.branches)
+            or any(not b.gone and not b.triage for b in repo.branches)
         )
         if has_wip:
             wip_repos.append(repo)
-        elif not has_gone:
+        elif not has_triage:
             clean += 1
 
     names = display_names(repos)
@@ -420,7 +604,7 @@ def print_report(repos: list[Repo]) -> None:
 
     # ── Likely safe ──────────────────────────────────────────────────────────
     if likely:
-        section_header("Likely safe to force-delete", len(likely))
+        section_header("Likely safe to clean up", len(likely))
         for repo, b in likely:
             t = b.triage
             branch_row(repo, b,
@@ -432,7 +616,8 @@ def print_report(repos: list[Repo]) -> None:
         for repo, b in manual:
             t = b.triage
             reason = c(f"({t.reason if t else 'unknown'})", DIM)
-            branch_row(repo, b, c("[gone]", RED) + f"  {reason}")
+            status = c("[gone]", RED) if b.gone else ""
+            branch_row(repo, b, f"{status}  {reason}")
 
     # ── Active WIP ───────────────────────────────────────────────────────────
     if wip_repos:
@@ -453,7 +638,7 @@ def print_report(repos: list[Repo]) -> None:
                 print(f"  {n:>{w}} :  {' '.join(state_flags)}")
 
             for b in repo.branches:
-                if b.gone:
+                if b.gone or b.triage:
                     continue
                 if b.upstream:
                     delta: list[str] = []
@@ -463,10 +648,13 @@ def print_report(repos: list[Repo]) -> None:
                         delta.append(c(f"↓{b.behind}", CYAN))
                     delta_str = (": " + " ".join(delta)) if delta else ""
                     tracking = f"[{b.upstream}{delta_str}]"
+                elif b.remote_label:
+                    tracking = f"[{b.remote_label}: untracked]"
                 else:
                     tracking = c("[no upstream]", DIM)
                 sha = c(b.sha[:8], DIM)
-                print(f"  {n:>{w}} : {b.name} {sha} {tracking}")
+                note = "  " + c(f"({b.note})", DIM) if b.note else ""
+                print(f"  {n:>{w}} : {b.name} {sha} {tracking}{note}")
 
     # ── Summary ───────────────────────────────────────────────────────────────
     total = len(renames) + len(safe) + len(likely) + len(manual) + len(wip_repos)
