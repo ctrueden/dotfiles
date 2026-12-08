@@ -1,7 +1,7 @@
 # Icy Bioimaging repositories
 
 [code/icy2/Icy-Kernel]
-checkout = git clone https://github.com/Icy-imaging/Icy-Kernel
+checkout = git clone git@github.com:Icy-imaging/Icy-Kernel
 
 [code/icy2/Mask-RCNN-DeepIcy]
 checkout = git clone git@github.com:carlosuc3m/Mask-RCNN-DeepIcy
@@ -22,7 +22,7 @@ checkout = git clone git@gitlab.pasteur.fr:bia/icy/extensions/appose
 checkout = git clone git@gitlab.pasteur.fr:bia/icy/extensions/ezplug
 
 [code/icy3/icy]
-checkout = git clone https://github.com/icy-imaging/icy
+checkout = git clone git@github.com:icy-imaging/icy
 
 [code/icy3/kernel-extensions]
 checkout = git clone git@gitlab.pasteur.fr:bia/icy/extensions/kernel-extensions
