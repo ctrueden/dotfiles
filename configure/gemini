@@ -1,0 +1,18 @@
+#!/bin/sh
+
+# ~/.gemini -- Gemini CLI config from dotfiles, plus synced data
+
+here=$(cd "$(dirname "$0")" && pwd)
+export DOTFILES="${DOTFILES:-$(cd "$here/.." && pwd)}"
+
+. "$DOTFILES/lib/files.sh"
+
+# Note: Remove any legacy wholesale ~/.gemini symlink before creating the directory.
+unlink_file "$HOME/.gemini"
+mkdir -p "$HOME/.gemini"
+cd "$HOME/.gemini"
+
+link_file "$DOTFILES/gemini/settings.json" settings.json
+link_file "$DOTFILES/AGENTS.md" GEMINI.md
+
+link_sync_dir "$HOME/Cloud/AI/Gemini" "~/.gemini"

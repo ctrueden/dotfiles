@@ -1,0 +1,18 @@
+#!/bin/sh
+
+# ~/.copilot -- GitHub Copilot CLI config from dotfiles, plus synced data
+
+here=$(cd "$(dirname "$0")" && pwd)
+export DOTFILES="${DOTFILES:-$(cd "$here/.." && pwd)}"
+
+. "$DOTFILES/lib/files.sh"
+
+# Note: Remove any legacy wholesale ~/.copilot symlink before creating the directory.
+unlink_file "$HOME/.copilot"
+mkdir -p "$HOME/.copilot"
+cd "$HOME/.copilot"
+
+link_file "$DOTFILES/copilot/settings.json" settings.json
+link_file "$DOTFILES/AGENTS.md" copilot-instructions.md
+
+link_sync_dir "$HOME/Cloud/AI/Copilot" "~/.copilot"

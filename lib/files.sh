@@ -63,3 +63,26 @@ unlink_file() {
     (set -x; rm "$1")
   fi
 }
+
+# Links items from an externally synced directory into the current directory.
+# Note: A real directory here holds local data, which must first be merged
+# into the synced copy by hand, so we leave it be.
+link_sync_dir() {
+  sync_dir="$1"
+  target_label="$2"
+  test -d "$sync_dir" || return 0
+  if [ -n "$WINDOWS" ]; then
+    echo "Warning: cannot link synced data in $target_label on Windows; skipping." >&2
+    return 0
+  fi
+  for src in "$sync_dir"/*; do
+    test -e "$src" || continue
+    dest=$(basename "$src")
+    if [ -d "$dest" ] && [ ! -h "$dest" ]; then
+      echo "Warning: $target_label/$dest is a real directory; merge it into" \
+        "$src, then rerun." >&2
+      continue
+    fi
+    link_file "$src" "$dest"
+  done
+}
