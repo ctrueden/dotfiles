@@ -21,9 +21,16 @@ sha=9a134200a152d90a0f1820d6aa74c3369d8539c068b523852549d74b16739fa8
 opt="$HOME/.local/opt"
 dir="$opt/zsh-$zsh_ver"
 
-# Note: In Git Bash, / is the root of the Git for Windows install.
+# Note: In Git Bash, / is the root of the Git for Windows install. But a shell
+# begun before a scoop update of Git runs from the old version's folder, so
+# for scoop's Git, the root is the current version's folder instead.
+root=${SCOOP:-$HOME/scoop}/apps/git/current
+test -x "$root/usr/bin/bash.exe" || root=
+
+# Note: This compares files rather than running zsh, since the root's zsh may
+# need an MSYS runtime other than the one this shell has loaded.
 if [ "${1:-}" = --check ]; then
-  /usr/bin/zsh --version 2>/dev/null | grep -qF "zsh ${zsh_ver%-*} "
+  cmp -s "$dir/usr/bin/zsh.exe" "$root/usr/bin/zsh.exe"
   exit
 fi
 
@@ -42,4 +49,4 @@ if [ ! -x "$dir/usr/bin/zsh.exe" ]; then
   done
 fi
 
-cp -R "$dir/usr/." /usr/ && cp -R "$dir/etc/." /etc/
+cp -R "$dir/usr/." "$root/usr/" && cp -R "$dir/etc/." "$root/etc/"

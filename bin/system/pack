@@ -448,6 +448,23 @@ try() {
   return $c
 }
 
+# Updates scoop's Git, if installed, even though this script runs in a shell
+# of that very Git, which scoop would otherwise refuse to update.
+# Note: Doing so is safe, as scoop installs the new version in a folder beside
+# the old one, which running shells keep using; but scoop's check for running
+# processes can only be turned off for all apps, so it is off for this alone.
+# Custom installers into Git's root (e.g. install-zsh) then reinstall.
+scoop_update_git() {
+  test -d "$scoop_dir/apps/git" || return 0
+  case "$(scoop config ignore_running_processes)" in
+    [Tt]rue) try scoop update git; return ;;
+  esac
+  run scoop config ignore_running_processes true
+  try scoop update git; c=$?
+  run scoop config rm ignore_running_processes
+  return $c
+}
+
 # Upgrades everything installed through each package manager present,
 # whether or not the manifest lists it.
 upgrade_all() {
@@ -480,7 +497,7 @@ upgrade_all() {
 
   if has scoop; then
     upgrading "Scoop packages"
-    try scoop update && try scoop update '*'
+    try scoop update && { scoop_update_git; try scoop update '*'; }
   fi
 
   if has winget; then
