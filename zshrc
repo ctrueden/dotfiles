@@ -43,7 +43,16 @@ if [[ ! -f "$ZPM_DIR/zpm.zsh" ]]; then
 		echo "[ERROR] No git executable found. Cannot install zpm."
 		exit 1
 	}
-	$GIT clone --recursive https://github.com/zpm-zsh/zpm "$ZPM_DIR"
+	# Note: Clone beside it, then move it into place, so that a shell starting
+	# meanwhile (e.g. another tab) never sees a partial clone. If another shell
+	# finishes first, its clone is used and this one is discarded.
+	_zpm_tmp="$ZPM_DIR.tmp.$$"
+	$GIT clone --recursive https://github.com/zpm-zsh/zpm "$_zpm_tmp" &&
+		{ [[ -e "$ZPM_DIR" ]] || mv -- "$_zpm_tmp" "$ZPM_DIR"; }
+	rm -rf -- "$_zpm_tmp"
+	unset _zpm_tmp
+	[[ -f "$ZPM_DIR/zpm.zsh" ]] ||
+		echo "[ERROR] zpm is not installed. Remove $ZPM_DIR and open a new shell."
 fi
 
 source "$ZPM_DIR/zpm.zsh"
