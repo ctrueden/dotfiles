@@ -317,6 +317,9 @@ checkout = git clone git@github.com:mkitti/SteerableWaveletKitt
 [code/sj-stuff/Unet-Segmentation]
 checkout = git clone git@github.com:lmb-freiburg/Unet-Segmentation
 
+[code/sj-stuff/acardona-scripts]
+checkout = git clone git@github.com:acardona/scripts acardona-scripts
+
 [code/sj-stuff/antibiogramj]
 checkout = git clone git://git.code.sf.net/p/antibiogramj/code antibiogramj
 

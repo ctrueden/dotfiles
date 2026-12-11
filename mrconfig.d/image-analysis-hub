@@ -3,11 +3,17 @@
 [code/iah/DeXtrusion]
 checkout = git clone git@github.com:Image-Analysis-Hub/DeXtrusion
 
+[code/iah/bigfish-appose]
+checkout = git clone git@github.com:Image-Analysis-Hub/bigfish-appose
+
 [code/iah/cellpose-appose]
 checkout = git clone git@github.com:Image-Analysis-Hub/cellpose-appose
 
 [code/iah/dextrusion-appose]
 checkout = git clone git@github.com:Image-Analysis-Hub/dextrusion-appose
+
+[code/iah/fiji-appose]
+checkout = git clone git@github.com:Image-Analysis-Hub/fiji-appose
 
 [code/iah/yolo-appose]
 checkout = git clone git@github.com:Image-Analysis-Hub/yolo-appose
