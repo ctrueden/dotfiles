@@ -6,7 +6,7 @@ $env:PATH = "$HOME\.local\bin;$env:PATH"
 Set-Alias grep sls
 Set-Alias less more
 Set-Alias which gcm
-Set-Alias vi vim
+if (Get-Command nvim -ErrorAction SilentlyContinue) { Set-Alias vi nvim } else { Set-Alias vi vim }
 function asdf { cd "$HOME"; clear }
 function c { clear; ls $args }
 function gocfg { cd "$env:DOTFILES" }
