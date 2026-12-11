@@ -110,7 +110,7 @@ apt|scoop:make
 # git
 apt|brew:git-delta | scoop:delta
 apt|brew|scoop:git-lfs
-apt:myrepos | brew:mr
+apt|custom:myrepos | brew:mr
 brew|scoop|custom:gh
 
 # python

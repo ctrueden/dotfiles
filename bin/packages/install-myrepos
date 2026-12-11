@@ -1,0 +1,41 @@
+#!/bin/sh
+
+# Installs a pinned myrepos release into ~/.local/opt, verified against a
+# SHA-256 recorded here, and copies its mr script into ~/.local/bin, where
+# its #!/usr/bin/perl line finds Git for Windows' Perl. Copied, not linked,
+# since Git Bash's ln -s copies anyway. The tarball comes from Debian, as
+# upstream's git web interface refuses scripted downloads.
+# Note: Debian's pool keeps only its current version, so a new myrepos
+# release there breaks this URL; then bump myrepos_ver and the hash together,
+# computing the hash with sha256sum.
+#
+# Platforms: windows
+#
+# With --check, reports via exit code whether the pinned mr is installed.
+
+. "${DOTFILES:?}/lib/download.sh"
+
+myrepos_ver=1.20180726
+sha=9e9e4c114aae22e0aac51ecbc8d84ae617a5e5dfa979fab0d3bc42945f603f1e
+
+opt="$HOME/.local/opt"
+dir="$opt/myrepos-$myrepos_ver"
+bin="$HOME/.local/bin"
+
+if [ "${1:-}" = --check ]; then
+  cmp -s "$dir/mr" "$bin/mr"
+  exit
+fi
+
+if [ ! -f "$dir/mr" ]; then
+  download_verified "https://deb.debian.org/debian/pool/main/m/myrepos/myrepos_$myrepos_ver.tar.xz" "$sha" &&
+  mkdir -p "$opt" &&
+  tar -xJf "$downloaded" -C "$opt" || exit 1
+
+  # Remove any versions this one replaces.
+  for d in "$opt"/myrepos-*; do
+    test "$d" = "$dir" || rm -rf "$d"
+  done
+fi
+
+mkdir -p "$bin" && cp "$dir/mr" "$bin/mr" && chmod +x "$bin/mr"
