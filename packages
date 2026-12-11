@@ -122,29 +122,38 @@ apt|brew|scoop:gettext
 apt|brew:shared-mime-info
 apt|brew|scoop:zstd
 
-# desktop
-brew:duti  gui  # for setting default document and URL handlers
-apt:dconf-editor  gui
-apt|brew:fontconfig  gui
+# web browsers
+winget:Mozilla.Firefox | cask|custom:firefox
+cask:google-chrome | winget:Google.Chrome  # For dev testing, not my daily driver.
+
+# terminal apps
 cask|custom:font-hack-nerd-font | scoop:nerd-fonts/Hack-NF  gui
 cask|custom:kitty  gui
 winget:Microsoft.WindowsTerminal  gui
-winget:9MSMLRH6LZF3  gui  # Windows Notepad, from the Microsoft Store.
+
+# desktop tweaking and empowerment
+brew:duti  gui  # for setting default document and URL handlers
+apt:dconf-editor  gui
+apt|brew:fontconfig  gui
 winget:Microsoft.PowerToys  gui
 apt:gnome-shell-extension-manager  gui
 apt:gnome-system-monitor  gui
 apt:gnome-tweaks  gui
-winget:Mozilla.Firefox | cask|custom:firefox  gui
-cask:deskflow/tap/deskflow | flatpak:org.deskflow.deskflow | winget:Deskflow.Deskflow  gui
-apt|cask:libreoffice | winget:TheDocumentFoundation.LibreOffice  gui
+cask:hammerspoon  gui  # for F12 key toggling kitty quick-access-terminal
 apt:diodon  gui  # clipboard manager
 cask:maccy  gui  # clipboard manager
-apt|cask:vlc | winget:VideoLAN.VLC  gui
-winget:AgileBits.1Password | cask|custom:1password  gui
-cask:hammerspoon  gui  # for F12 key toggling kitty quick-access-terminal
 cask:rectangle  gui
 cask:stats  gui
+
+# desktop remoting and connections
+cask:deskflow/tap/deskflow | flatpak:org.deskflow.deskflow | winget:Deskflow.Deskflow  gui
 cask:xquartz  gui
+
+# other desktop apps
+winget:9MSMLRH6LZF3  gui  # Windows Notepad, from the Microsoft Store.
+apt|cask:libreoffice | winget:TheDocumentFoundation.LibreOffice  gui
+apt|cask:vlc | winget:VideoLAN.VLC  gui
+winget:AgileBits.1Password | cask|custom:1password  gui
 
 [media]  # tools for working with and converting media files
 apt|brew|scoop:ffmpeg
@@ -210,7 +219,6 @@ uv:twine
 uv:yamllint  replaces=apt:yamllint
 cask:jetbrains-toolbox | winget:JetBrains.Toolbox  gui
 cask:visual-studio-code | winget:Microsoft.VisualStudioCode  gui
-cask:google-chrome | winget:Google.Chrome  gui  # For dev testing, not my daily driver.
 apt:turtle-nautilus  ppa=philippun/turtle  gui  # git integration for Nautilus
 
 [primary]  # tools to install only on main machines
