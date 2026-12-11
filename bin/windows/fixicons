@@ -1,0 +1,29 @@
+#!/bin/sh
+
+#
+# fixicons - move every system tray icon out of the overflow menu
+#
+# Usage: fixicons
+#
+# Windows 11 has no "always show all icons" setting: each new tray icon
+# lands in the hidden-icons flyout. Explorer keeps one key per icon under
+# HKCU\Control Panel\NotifyIconSettings, and shows the icon on the taskbar
+# when its IsPromoted value is 1. This sets IsPromoted on every key and
+# lists the icons it moved. Explorer picks up the change at once.
+#
+# Run it whenever the ^ button reappears next to the tray, which means
+# some icon is hidden again.
+#
+# Note: NotifyIconPromote (https://github.com/Aemony/NotifyIconPromote)
+# does the same continuously, by watching the registry key.
+#
+
+powershell.exe -NoProfile -NonInteractive -Command '
+  Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" | ForEach-Object {
+    $p = Get-ItemProperty $_.PSPath
+    if ($p.IsPromoted -ne 1) {
+      Set-ItemProperty $_.PSPath IsPromoted 1 -Type DWord
+      "Shown: " + $(if ($p.ExecutablePath) { Split-Path -Leaf $p.ExecutablePath } else { $_.PSChildName })
+    }
+  }
+' | tr -d '\r'
