@@ -60,6 +60,12 @@ _progress oh-my-zsh
 
 # --== oh-my-zsh ==--
 
+# Note: oh-my-zsh.sh normally sets this, but zpm loads omz pieces without it,
+# and zpm itself stopped setting it in v6. Plugins (e.g. last-working-dir)
+# then write their caches to the filesystem root.
+ZSH_CACHE_DIR="${ZSH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/zsh}"
+mkdir -p "$ZSH_CACHE_DIR"
+
 # Disable oh-my-zsh's automatic updates; we'll use "zgen update" instead.
 export DISABLE_AUTO_UPDATE="true"
 
