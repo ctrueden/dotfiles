@@ -124,7 +124,7 @@ apt|brew|scoop:zstd
 
 # web browsers
 winget:Mozilla.Firefox | cask|custom:firefox
-cask:google-chrome | winget:Google.Chrome | apt:google-chrome-stable  repo=google-chrome  # For dev testing, not my daily driver.
+cask:google-chrome | winget:Google.Chrome.EXE | apt:google-chrome-stable  repo=google-chrome  # For dev testing, not my daily driver.
 
 # terminal apps
 cask|custom:font-hack-nerd-font | scoop:nerd-fonts/Hack-NF  gui
@@ -162,7 +162,7 @@ apt|brew|scoop:imagemagick
 apt|brew:netpbm
 apt|brew|scoop:pandoc
 apt|brew:webp | scoop:libwebp
-apt:libtiff-tools | brew|scoop:libtiff
+apt:libtiff-tools | brew:libtiff
 brew|scoop:exiftool | apt:libimage-exiftool-perl
 brew:media-info | apt|scoop:mediainfo
 #npm:svg-term-cli  # Unmaintained since 2018.
