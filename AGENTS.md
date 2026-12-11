@@ -37,6 +37,11 @@ See `$DOTFILES/plugins/AGENTS.md` for dotfiles plugin conventions.
 
 ## Git
 
+- Disclose agent use with an `Assisted-by` commit trailer with harness + model + version
+  - Ex: `Assisted-by: Claude Code (Claude Opus 5.5)`
+  - Ex: `Assisted-by: GitHub Copilot (GPT 5.6 Luna)`
+  - Ex: `Assisted-by: Google Antigravity (Gemini 4 Neon)`
+  - Ex: `Assisted-by: Qwen Code (Qwen 3.8 Flash Next)`
 - Default: commit directly to `main`. Do not create a topic branch unless I ask,
   or the project clearly uses a PR-based flow.
 - Branch names (when branching): web-case (`fix-the-thing`, not `fixTheThing`)
