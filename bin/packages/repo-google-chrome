@@ -1,0 +1,35 @@
+#!/bin/sh
+
+# Sets up Google Chrome's apt repository, for entries naming repo=google-chrome.
+# Adapted from the postinst script of the google-chrome-stable package.
+#
+# With --check, reports via exit code whether the repository is set up.
+
+set -eu
+
+. "${DOTFILES:?}/lib/apt-repo.sh"
+
+repo=https://dl.google.com/linux/chrome-stable/deb/
+keyring=/usr/share/keyrings/google-chrome.gpg
+
+# Note: Older packages wrote an entry for dl.google.com/linux/chrome/deb/,
+# which still works, so either URL counts as set up.
+if [ "${1:-}" = --check ]; then
+  test -e "$keyring" && apt_repo_has 'dl\.google\.com/linux/chrome'
+  exit
+fi
+
+apt_repo_require
+test "$(dpkg --print-architecture)" = amd64 || {
+  echo "Google's apt repository serves stable Chrome only for amd64." >&2
+  exit 1
+}
+
+# Known-good fingerprint: the primary key named in the package's postinst,
+# and shown by gpg --show-keys on the key at the URL below.
+apt_repo_key https://dl.google.com/linux/linux_signing_key.pub "$keyring" \
+  EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+# Note: The package rewrites this same file, with the same keyring, on install
+# and on each upgrade, so the two never duplicate each other.
+apt_repo_has 'dl\.google\.com/linux/chrome' ||
+  apt_repo_sources google-chrome "$repo" stable main "$keyring" amd64

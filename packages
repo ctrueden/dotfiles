@@ -124,7 +124,7 @@ apt|brew|scoop:zstd
 
 # web browsers
 winget:Mozilla.Firefox | cask|custom:firefox
-cask:google-chrome | winget:Google.Chrome  # For dev testing, not my daily driver.
+cask:google-chrome | winget:Google.Chrome | apt:google-chrome-stable  repo=google-chrome  # For dev testing, not my daily driver.
 
 # terminal apps
 cask|custom:font-hack-nerd-font | scoop:nerd-fonts/Hack-NF  gui
