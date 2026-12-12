@@ -1,0 +1,43 @@
+#!/bin/sh
+
+# Moves directories from their old spots in $HOME to where lib/env.conf and
+# lib/env-unix.conf now point. Safe to rerun.
+
+case "$(uname)" in
+  MINGW*|MSYS*|CYGWIN*) exit 0 ;;
+esac
+
+here=$(cd "$(dirname "$0")" && pwd)
+export DOTFILES="${DOTFILES:-$(dirname "$here")}"
+. "$DOTFILES/lib/env.sh"
+
+migrate() { # old new
+  [ -d "$1" ] && [ ! -h "$1" ] && [ "$1" != "$2" ] || return 0
+  if [ -e "$2" ]; then
+    echo "Warning: both $1 and $2 exist; merge them by hand." >&2
+    return 0
+  fi
+  mkdir -p "$(dirname "$2")" && (set -x; mv "$1" "$2")
+}
+
+# Note: A shell opened before this script ran has zsh-nvm clone a fresh nvm
+# into the new spot. Such a clone has no Node versions, so discard it.
+if [ -d "$HOME/.nvm/versions" ] && [ -d "$NVM_DIR" ] &&
+  [ ! -e "$NVM_DIR/versions" ]
+then
+  (set -x; rm -rf "$NVM_DIR")
+fi
+
+migrate "$HOME/.cargo" "$CARGO_HOME"
+migrate "$HOME/.rustup" "$RUSTUP_HOME"
+migrate "$HOME/.gradle" "$GRADLE_USER_HOME"
+migrate "$HOME/.nvm" "$NVM_DIR"
+migrate "$HOME/.julia" "$JULIAUP_DEPOT_PATH"
+migrate "$HOME/.ipython" "$IPYTHONDIR"
+migrate "$HOME/.jupyter" "$JUPYTER_CONFIG_DIR"
+migrate "$HOME/.dvdcss" "$DVDCSS_CACHE"
+
+# Only a cache, which zsh rebuilds under $XDG_CACHE_HOME.
+if [ -d "$HOME/.zcompcache" ]; then
+  (set -x; rm -rf "$HOME/.zcompcache")
+fi

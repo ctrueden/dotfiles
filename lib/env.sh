@@ -21,4 +21,9 @@ unset _env_var _env_val
 
 set -a
 . "${DOTFILES:?}"/lib/env.conf
+# Note: See env-unix.conf for why Windows skips it.
+case "${OSTYPE-}" in
+  msys*|cygwin*) ;;
+  *) . "$DOTFILES"/lib/env-unix.conf ;;
+esac
 set +a

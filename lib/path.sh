@@ -44,6 +44,7 @@ if [ -z "$BREW" ]; then
   done
 fi
 
+path_prepend "${CARGO_HOME:-$HOME/.cargo}/bin"  # rustup, cargo install
 path_prepend "$HOME/.local/bin"                 # pip --user, uv (Linux)
 _d=$(echo "$HOME"/Library/Python/*/bin | head -n1) 2>/dev/null
 path_prepend "$_d"                              # pip --user (macOS)

@@ -4,7 +4,8 @@
 # against the SHA-256 GitHub records for the release asset, and links julia
 # and juliaup into ~/.local/bin. Used instead of the official installer, which
 # is unpinned and adds juliaup's own dir to the PATH via shell rc blocks.
-# Julia versions themselves live in ~/.julia/juliaup, managed by juliaup.
+# Julia versions themselves live in $JULIAUP_DEPOT_PATH/juliaup (see
+# lib/env-unix.conf), managed by juliaup.
 # A portable juliaup cannot update itself: to upgrade, bump juliaup_ver and the
 # hashes together; GitHub shows each asset's SHA-256 on the release page, and
 # as its digest via https://api.github.com/repos/JuliaLang/juliaup/releases/tags/vVERSION

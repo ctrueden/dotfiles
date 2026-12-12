@@ -30,6 +30,10 @@ Where things go
   - It must stay in the syntax both parsers accept: `KEY=value`, `${VAR}`,
     `${VAR:-default}`; no `export`, quotes, command substitution or
     `$DOTFILES`.
+- **`lib/env-unix.conf`**: like `env.conf` (same syntax and consumers), but
+  skipped on Windows, where programs not launched from these shells would
+  miss the variables. Data and state relocations go here; add each one to
+  `configure/xdg` too, which moves what is already on a machine.
 - **`lib/path.sh`**: `PATH`, which is computed rather than static.
 - **`plugins/*.sh`**: anything needing `$DOTFILES`, a command's output, or only
   interactive use (`EDITOR`, `LESS`, `STARSHIP_CONFIG`, ...).

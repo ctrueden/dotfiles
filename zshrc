@@ -143,6 +143,10 @@ test "$(uname)" != Darwin || zsh_plugins=($zsh_plugins @omz/macos)
 zpm load $zsh_plugins 2> >(grep -v '^cp: \(cannot copy cyclic symbolic link\|.*directory causes a cycle\)' >&2)
 #                     ^ HACK: Suppress annoying warnings from cp.
 
+# Note: omz/lib/completion leaves cache-path empty here, which means
+# ~/.zcompcache, so set it after the plugins have loaded.
+zstyle ':completion:*' cache-path "$ZSH_CACHE_DIR/zcompcache"
+
 # use ctrl+] for zsh-nohup plugin
 bindkey "\C]" nohup-command-line
 
