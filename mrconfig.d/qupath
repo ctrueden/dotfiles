@@ -12,9 +12,6 @@ checkout = git clone git@github.com:qupath/i2k-qupath-for-python-programmers
 [code/qupath/microscope_command_server]
 checkout = git clone git@github.com:uw-loci/microscope_command_server
 
-[code/qupath/paquo]
-checkout = git clone git@github.com:Bayer-Group/paquo
-
 [code/qupath/qubalab]
 checkout = git clone git@github.com:qupath/qubalab
 
