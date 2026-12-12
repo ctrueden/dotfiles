@@ -12,7 +12,7 @@ nvim_ok() {
 nvim_ok || { echo "Warning: nvim too old: $(nvim --version | head -1)"; exit 0; }
 
 here=$(cd "$(dirname "$0")" && pwd)
-export DOTFILES="${DOTFILES:-$(cd "$here/../.." && pwd)}"
+export DOTFILES="${DOTFILES:-$(cd "$here/.." && pwd)}"
 
 . "$DOTFILES/lib/files.sh"
 

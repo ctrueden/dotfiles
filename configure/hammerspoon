@@ -6,7 +6,7 @@
 [ "$(uname)" = Darwin ] || exit 0
 
 here=$(cd "$(dirname "$0")" && pwd)
-dotfiles="${DOTFILES:-$(cd "$here/../.." && pwd)}"
+dotfiles="${DOTFILES:-$(cd "$here/.." && pwd)}"
 
 defaults write org.hammerspoon.Hammerspoon MJConfigFile \
   "$dotfiles/hammerspoon/init.lua"
