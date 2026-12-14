@@ -1,21 +1,23 @@
 #!/bin/sh
 
-# Runs Qwen Code against a local Qwen3.8 model managed by shoehorn.
+# Runs Qwen Code against a local Qwen model: fitted by shoehorn, or a pinned
+# pre-quantized download.
 
 set -eu
 
 usage() {
   cat <<EOF
-Usage: qcode [--tier large|medium|small|flash-large|flash-medium] [-y|--yes] [--force] [--setup] [--status] [--cleanup] [-- QWEN_ARGS...]
+Usage: qcode [--tier TIER] [-y|--yes] [--force] [--setup] [--status] [--cleanup] [-- QWEN_ARGS...]
 
-Runs Qwen Code with a local Qwen model. On first use of standard tiers,
+Runs Qwen Code with a local Qwen model. On first use of the fitted tiers,
 prompts for the machine type and usable model memory, then fits missing
-models. Flash tiers download pre-quantized Qwen3.8-Flash-Next dynamic GGUFs.
+models. The other tiers download pinned, pre-quantized Unsloth GGUFs.
 
 Options:
   --tier TIER  Select tier:
                  flash-large   Qwen3.8-Flash-Next 125B MoE (128k context)
                  flash-medium  Qwen3.8-Flash-Next 125B MoE (64k context)
+                 qwen4-35b     Qwen4-35B-A3B MoE, UD-Q4_K_XL (128k context)
                  large         Local fit (up to 128k context; default)
                  medium        Local fit (up to 64k context)
                  small         Local fit (32k context; short answers)
@@ -59,7 +61,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --tier)
       shift
-      test $# -gt 0 || fail "--tier needs large, medium, small, flash-large, or flash-medium"
+      test $# -gt 0 || fail "--tier needs a tier name; see --help"
       tier=$1 ;;
     -y|--yes) yes=1 ;;
     --force) force=1 ;;
@@ -83,7 +85,7 @@ case "$tier" in
 esac
 
 case "$tier" in
-  large|medium|small|flash-large|flash-medium) ;;
+  large|medium|small|flash-large|flash-medium|qwen4-35b) ;;
   *) fail "unknown tier: $tier" ;;
 esac
 
@@ -213,12 +215,26 @@ small_repo=${small_repo:-${fast_repo:-}}
 medium_budget=${medium_budget:-${balanced_budget:-}}
 hardware_defaults
 
+# Note: tiers with a download manifest skip shoehorn and fetch pinned files.
+is_download_tier() {
+  case "$1" in flash-large|flash-medium|qwen4-35b) return 0 ;; *) return 1 ;; esac
+}
+
 tier_repo() {
   case "$1" in
     large) printf '%s\n' "$large_repo" ;;
     medium) printf '%s\n' "$medium_repo" ;;
     small) printf '%s\n' "$small_repo" ;;
     flash-large|flash-medium) printf '%s\n' "unsloth/Qwen3.8-Flash-Next-GGUF" ;;
+    qwen4-35b) printf '%s\n' "unsloth/Qwen4-35B-A3B-GGUF" ;;
+  esac
+}
+
+tier_label() {
+  case "$1" in
+    flash-large|flash-medium) printf '%s\n' "Qwen3.8-Flash-Next" ;;
+    qwen4-35b) printf '%s\n' "Qwen4-35B-A3B" ;;
+    *) printf '%s\n' "Qwen3.8" ;;
   esac
 }
 
@@ -228,7 +244,7 @@ tier_budget() {
 
 tier_context() {
   case "$1" in
-    flash-large) printf '%s\n' 131072 ;;
+    flash-large|qwen4-35b) printf '%s\n' 131072 ;;
     flash-medium) printf '%s\n' 65536 ;;
     large) printf '%s\n' "$large_context" ;;
     medium) printf '%s\n' "$medium_context" ;;
@@ -238,34 +254,69 @@ tier_context() {
 
 tier_kv() {
   case "$1" in
-    flash-large|flash-medium) printf '%s\n' q8_0 ;;
+    flash-large|flash-medium|qwen4-35b) printf '%s\n' q8_0 ;;
     *) printf '%s\n' "$kv" ;;
   esac
 }
 
-flash_base_dir="$models/qwen38-flash-next"
-# Note: pinned to a commit, so that a resumed download can never splice two
-# revisions of a shard together the way a mutable branch would.
-flash_commit=766911a6b7369840a91dbcd95f9f997acaab6cd6
-flash_base_url="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/$flash_commit"
+# Note: each download is pinned to a commit, so that a resumed download can
+# never splice two revisions of a shard together the way a mutable branch would.
+download_commit() {
+  case "$1" in
+    flash-large|flash-medium) printf '%s\n' 766911a6b7369840a91dbcd95f9f997acaab6cd6 ;;
+    qwen4-35b) printf '%s\n' 3260a77d6f04ad2a5b227b1915b6a1d148140fad ;;
+  esac
+}
+
+download_dir() {
+  case "$1" in
+    flash-large|flash-medium) printf '%s\n' "$models/qwen38-flash-next" ;;
+    qwen4-35b) printf '%s\n' "$models/qwen4-35b-a3b" ;;
+  esac
+}
+
+download_url() {
+  printf 'https://huggingface.co/%s/resolve/%s\n' "$(tier_repo "$1")" "$(download_commit "$1")"
+}
+
+download_description() {
+  case "$1" in
+    flash-large|flash-medium) printf '%s\n' "Qwen3.8-Flash-Next (UD-Q3_K_XL, ~90GB)" ;;
+    qwen4-35b) printf '%s\n' "Qwen4-35B-A3B (UD-Q4_K_XL, ~36GB)" ;;
+  esac
+}
 
 # One entry per file as "<path> <size> <sha256>". Refresh the sizes and hashes
 # from the tree API, whose lfs.oid is the file's sha256:
-#   curl -fsS "https://huggingface.co/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/$flash_commit/UD-Q3_K_XL" |
-#     jq -r '.[] | [.path, .size, .lfs.oid] | "@ \"\(.path) \(.size) \(.lfs.oid)\""'
-flash_manifest() {
-  cat <<'EOF'
+#   curl -fsS "https://huggingface.co/api/models/<repo>/tree/<commit>/<quant>" |
+#     jq -r '.[] | "\(.path) \(.size) \(.lfs.oid)"'
+download_manifest() {
+  case "$1" in
+    flash-large|flash-medium)
+      cat <<'EOF'
 UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf 10946624 f2ef4328929d8b8c8930e2856eef52128dd4ce3425302f04bc3c657431cc4c49
 UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00002-of-00003.gguf 49983253824 7d230e7c9421d868b89eebaf23033af0ea1a4e046956df00fb156814fb62346e
 UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00003-of-00003.gguf 39992153376 21d4f90f9cd7b7c3a1582667c20cb22f7b03de895b88a23bb20aaeaa44f2c199
 EOF
-  # MTP: add MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf 2786568256 5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6
+      # MTP: add MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf 2786568256 5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6
+      ;;
+    qwen4-35b)
+      # Note: the last shard is the 20B n-gram (engram) table, which llama-server
+      # reads from disk on demand; the MTP head is inside the first shard.
+      cat <<'EOF'
+UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf 24719106144 df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
+UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf 11520258240 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+EOF
+      ;;
+  esac
 }
 
 tier_model() {
   case "$1" in
     flash-large|flash-medium)
-      printf '%s/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf\n' "$flash_base_dir" ;;
+      printf '%s/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf\n' "$(download_dir "$1")" ;;
+    qwen4-35b)
+      printf '%s/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n' "$(download_dir "$1")" ;;
     *)
       model_context=$(tier_context "$1")
       printf '%s/qwen38-%s-%s-%sg-%sk.gguf\n' \
@@ -273,17 +324,17 @@ tier_model() {
   esac
 }
 
-# Note: MTP is disabled until stock llama.cpp can load the shared MTP GGUF.
-# It omits token_embd.weight (shared with the main model), which needs the
-# custom branch https://github.com/danielhanchen/llama.cpp (qwen4exp/mtp).
+# Note: MTP is disabled for Flash-Next until stock llama.cpp can load the shared
+# MTP GGUF. It omits token_embd.weight (shared with the main model), which needs
+# the custom branch https://github.com/danielhanchen/llama.cpp (qwen4exp/mtp).
 # To re-enable once llama.cpp supports it: restore the case below, and uncomment
-# the MTP entry in flash_manifest, which both the install check and the download
-# loop read.
+# the MTP entry in download_manifest, which both the install check and the
+# download loop read. (Qwen4-35B-A3B needs no separate file; see start_server.)
 tier_mtp_model() {
   printf '\n'
   # case "$1" in
   #   flash-large|flash-medium)
-  #     printf '%s/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf\n' "$flash_base_dir" ;;
+  #     printf '%s/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf\n' "$(download_dir "$1")" ;;
   #   *)
   #     printf '\n' ;;
   # esac
@@ -293,59 +344,59 @@ file_size() { # path -- 0 when the file is absent
   test -f "$1" && wc -c < "$1" | tr -d ' ' || printf '0'
 }
 
-flash_shard_complete() { # path size
-  test "$(file_size "$flash_base_dir/$1")" = "$2"
+shard_complete() { # tier path size
+  test "$(file_size "$(download_dir "$1")/$2")" = "$3"
 }
 
-flash_models_installed() {
+downloads_installed() { # tier
   while read -r file size sha; do
-    flash_shard_complete "$file" "$size" || return 1
+    shard_complete "$1" "$file" "$size" || return 1
   done <<EOF
-$(flash_manifest)
+$(download_manifest "$1")
 EOF
-  # MTP: the entry in flash_manifest covers the MTP file once it is enabled.
 }
 
 # Note: checksums are only spent on bytes fetched now; a file that already has
 # its pinned size is trusted, so --status and startup stay fast on full installs.
-download_flash_models() {
-  flash_models_installed && return 0
+download_models() { # tier
+  downloads_installed "$1" && return 0
 
   if [ -z "$yes" ]; then
     test -t 0 || fail "model setup needs an interactive terminal; rerun with -y"
-    printf 'Downloading Qwen3.8-Flash-Next (UD-Q3_K_XL, ~90GB). Continue? [y/N] ' >&2
+    printf 'Downloading %s. Continue? [y/N] ' "$(download_description "$1")" >&2
     read -r answer </dev/tty
     case "$answer" in y|Y|yes|YES) ;; *) exit 0 ;; esac
   fi
 
-  mkdir -p "$flash_base_dir"
+  base_dir=$(download_dir "$1")
+  base_url=$(download_url "$1")
+  mkdir -p "$base_dir"
   while read -r file size sha; do
-    dest="$flash_base_dir/$file"
-    flash_shard_complete "$file" "$size" && continue
+    dest="$base_dir/$file"
+    shard_complete "$1" "$file" "$size" && continue
     mkdir -p "$(dirname "$dest")"
     # Note: a shard longer than the pinned one cannot be resumed from, since
     # curl would ask for a range past the end of the file and fail on every rerun.
     test "$(file_size "$dest")" -le "$size" || rm -f "$dest"
     # Note: -C - resumes a partial shard. Stitching resumed bytes onto a
     # re-uploaded file is the risk the pinned commit and checksum below rule out.
-    curl -fL -C - --progress-bar -o "$dest" "$flash_base_url/$file" ||
+    curl -fL -C - --progress-bar -o "$dest" "$base_url/$file" ||
       fail "interrupted; rerun qcode to resume $file"
-    flash_shard_complete "$file" "$size" || fail "unexpected size for $file"
+    shard_complete "$1" "$file" "$size" || fail "unexpected size for $file"
     test "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" || {
       rm -f "$dest"
       fail "checksum mismatch for $file"
     }
   done <<EOF
-$(flash_manifest)
+$(download_manifest "$1")
 EOF
 }
 
 fit_missing_models() {
-  case "$tier" in
-    flash-large|flash-medium)
-      download_flash_models
-      return ;;
-  esac
+  if is_download_tier "$tier"; then
+    download_models "$tier"
+    return
+  fi
 
   missing=
   for requested_tier in large medium small; do
@@ -428,6 +479,18 @@ start_server() {
           --alias "dotfiles-local-llama-$tier" \
           --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
         ;;
+      qwen4-35b)
+        # Note: the lazy mmap keeps the n-gram table on disk, reading its rows on
+        # demand. The MTP head is in the model file, so no -md is needed; Unsloth
+        # measured 2 drafted tokens as faster than 3 or 4.
+        llama-server -m "$requested_model" -c "$requested_context" -ngl 99 \
+          --cache-type-k "$requested_kv" --cache-type-v "$requested_kv" -np 1 -fa on \
+          --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
+          --spec-type draft-mtp --spec-draft-n-max 2 \
+          --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+          --alias "dotfiles-local-llama-$tier" \
+          --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
+        ;;
       *)
         llama-server -m "$requested_model" -c "$requested_context" -ngl 99 \
           --cache-type-k "$requested_kv" --cache-type-v "$requested_kv" -np 1 -fa on \
@@ -454,9 +517,9 @@ start_server() {
 configure_qwen() {
   settings="$HOME/.qwen/settings.json"
   mkdir -p "$(dirname "$settings")"
-  node - "$settings" "$1" "$tier" <<'EOF'
+  node - "$settings" "$1" "$tier" "$(tier_label "$tier")" <<'EOF'
 const fs = require('fs');
-const [settings, context, tier] = process.argv.slice(2);
+const [settings, context, tier, label] = process.argv.slice(2);
 const id = `dotfiles-local-llama-${tier}`;
 let config = {};
 try {
@@ -482,7 +545,7 @@ config.modelProviders.openai = providers.filter(
 );
 config.modelProviders.openai.push({
   id,
-  name: `Local Qwen3.8 ${tier} (llama.cpp)`,
+  name: `Local ${label} ${tier} (llama.cpp)`,
   baseUrl: 'http://127.0.0.1:8080/v1',
   envKey: 'DOTFILES_LOCAL_LLM_KEY',
   generationConfig: {
@@ -586,29 +649,24 @@ cleanup_cache() {
 show_status() {
   printf 'Backend: %s, model memory: %s GiB, reserve: %s\n' \
     "$backend" "$memory_gib" "$reserve"
-  for requested_tier in flash-large flash-medium large medium small; do
+  for requested_tier in flash-large flash-medium qwen4-35b large medium small; do
     model=$(tier_model "$requested_tier")
     model_context=$(tier_context "$requested_tier")
-    case "$requested_tier" in
-      flash-large|flash-medium)
-        if flash_models_installed; then
-          printf '%-13s %3sk %s\n' "$requested_tier:" \
-            "$((model_context / 1024))" "$model"
-        else
-          printf '%-13s %3sk not downloaded\n' "$requested_tier:" \
-            "$((model_context / 1024))"
-        fi
-        ;;
-      *)
-        if test -f "$model"; then
-          printf '%-13s %3sk %s\n' "$requested_tier:" \
-            "$((model_context / 1024))" "$model"
-        else
-          printf '%-13s %3sk not fitted\n' "$requested_tier:" \
-            "$((model_context / 1024))"
-        fi
-        ;;
-    esac
+    if is_download_tier "$requested_tier"; then
+      if downloads_installed "$requested_tier"; then
+        printf '%-13s %3sk %s\n' "$requested_tier:" \
+          "$((model_context / 1024))" "$model"
+      else
+        printf '%-13s %3sk not downloaded\n' "$requested_tier:" \
+          "$((model_context / 1024))"
+      fi
+    elif test -f "$model"; then
+      printf '%-13s %3sk %s\n' "$requested_tier:" \
+        "$((model_context / 1024))" "$model"
+    else
+      printf '%-13s %3sk not fitted\n' "$requested_tier:" \
+        "$((model_context / 1024))"
+    fi
   done
   cache_bytes=$(cache_source_bytes)
   if test "$cache_bytes" -gt 0; then
