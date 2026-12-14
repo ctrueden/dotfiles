@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+
+"""
+Measures the quality of qcode's local model tiers with single-shot exams.
+
+For each tier, launches llama-server exactly as qcode would (via qbench), sends
+a problem statement from lib/qexam/<problem>/problem.md, extracts the Python
+solution from the reply, and grades it with that problem's grade.py against a
+hidden answer key. Records the score, wall-clock and token cost of the answer,
+and simple code metrics: source lines, ruff findings and cyclomatic complexity.
+"""
+
+import argparse
+import ast
+import io
+import json
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import tokenize
+from datetime import datetime
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+script_dir = Path(__file__).resolve().parent
+
+
+def load_qbench():
+    # Note: qbench has no .py suffix, so it is loaded by path to share its server code.
+    loader = SourceFileLoader("qbench", str(script_dir / "qbench"))
+    module = module_from_spec(spec_from_loader("qbench", loader))
+    loader.exec_module(module)
+    return module
+
+
+qbench = load_qbench()
+
+exams_dir = script_dir.parent.parent / "lib" / "qexam"
+results_root = qbench.state_home / "qwen-local" / "qexam"
+fail, log = qbench.fail, qbench.log
+
+RUFF_RULES = "E,W,F,B,SIM,UP,C4,PERF,RET"
+
+
+def extract_code(content):
+    """The last ```python block of a reply; else the last fenced block; else all of it."""
+    blocks = re.findall(r"```python[^\n]*\n(.*?)```", content, re.DOTALL)
+    blocks = blocks or re.findall(r"```[^\n]*\n(.*?)```", content, re.DOTALL)
+    return blocks[-1] if blocks else content
+
+
+def source_lines(code):
+    """Lines holding code: not blank, not only a comment, not part of a docstring."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    docstring_lines = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                docstring_lines.update(range(body[0].lineno, body[0].end_lineno + 1))
+    lines = set()
+    skip = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+            tokenize.DEDENT, tokenize.ENDMARKER}
+    for token in tokenize.generate_tokens(io.StringIO(code).readline):
+        if token.type not in skip:
+            lines.update(range(token.start[0], token.end[0] + 1))
+    return len(lines - docstring_lines)
+
+
+def uvx(*args):
+    if not shutil.which("uvx"):
+        return None
+    result = subprocess.run(["uvx", "--quiet", *args], capture_output=True, text=True)
+    return result.stdout
+
+
+def code_metrics(path):
+    code = path.read_text()
+    metrics = {"sloc": source_lines(code)}
+    ruff = uvx("ruff", "check", "--isolated", "--select", RUFF_RULES,
+               "--output-format", "json", "--exit-zero", str(path))
+    if ruff:
+        findings = json.loads(ruff)
+        metrics["ruff_findings"] = len(findings)
+        metrics["ruff_codes"] = sorted({f["code"] for f in findings if f["code"]})
+    radon = uvx("radon", "cc", "--json", str(path))
+    if radon:
+        blocks = json.loads(radon).get(str(path), [])
+        if isinstance(blocks, list):
+            scores = [b["complexity"] for b in blocks if isinstance(b, dict)]
+            if scores:
+                metrics["max_complexity"] = max(scores)
+                metrics["mean_complexity"] = round(statistics.mean(scores), 2)
+    return metrics
+
+
+def count_tokens(port, text):
+    if not text:
+        return 0
+    return len(qbench.request(port, "/tokenize", {"content": text})["tokens"])
+
+
+def sit_exam(port, problem, max_tokens, run_dir):
+    statement = (exams_dir / problem / "problem.md").read_text()
+    payload = {
+        "messages": [{"role": "user", "content": statement}],
+        "max_tokens": max_tokens,
+        "cache_prompt": False,
+    }
+    started = time.monotonic()
+    response = qbench.request(port, "/v1/chat/completions", payload, timeout=7200)
+    wall = time.monotonic() - started
+    message = response["choices"][0]["message"]
+    content = message.get("content") or ""
+    reasoning = message.get("reasoning_content") or ""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "reply.md").write_text(content)
+    (run_dir / "reasoning.md").write_text(reasoning)
+    solution = run_dir / "solution.py"
+    solution.write_text(extract_code(content))
+
+    timings = response.get("timings", {})
+    result = {
+        "wall_s": round(wall, 1),
+        "finish": response["choices"][0].get("finish_reason"),
+        "total_tokens": timings.get("predicted_n"),
+        "reasoning_tokens": count_tokens(port, reasoning),
+        "answer_tokens": count_tokens(port, content),
+        "gen_tps": timings.get("predicted_per_second"),
+    }
+    grader = subprocess.run([sys.executable, "-I", str(exams_dir / problem / "grade.py"),
+                             str(solution)], capture_output=True, text=True)
+    if grader.returncode != 0:
+        fail(f"grader failed on {solution}:\n{grader.stderr}")
+    result["grade"] = json.loads(grader.stdout)
+    (run_dir / "grade.json").write_text(grader.stdout)
+    result["code"] = code_metrics(solution)
+    return result
+
+
+def mean(values):
+    values = [v for v in values if v is not None]
+    return statistics.mean(values) if values else None
+
+
+def fmt(value, spec):
+    return "-" if value is None else format(value, spec)
+
+
+def report(paths):
+    rows = []
+    for path in paths:
+        data = json.loads(Path(path).read_text())
+        host = data["machine"]["host"]
+        for tier in data["tiers"]:
+            runs = tier["runs"]
+            scores = [r["grade"]["score"] for r in runs]
+            rows.append([
+                host, data["problem"], tier["tier"], len(runs),
+                fmt(mean(scores), ".1%"),
+                f"{sum(s == 1.0 for s in scores)}/{len(runs)}",
+                fmt(mean(r["wall_s"] for r in runs) / 60, ".1f"),
+                fmt(mean(r["total_tokens"] for r in runs), ".0f"),
+                fmt(mean(r["code"]["sloc"] for r in runs), ".0f"),
+                fmt(mean(r["code"].get("ruff_findings") for r in runs), ".1f"),
+                fmt(mean(r["code"].get("max_complexity") for r in runs), ".1f"),
+            ])
+    header = ["host", "problem", "tier", "n", "score", "perfect",
+              "min", "tokens", "sloc", "ruff", "max cc"]
+    widths = [max(len(str(r[i])) for r in [header, *rows]) for i in range(len(header))]
+    for row in [header, *rows]:
+        print("  ".join(str(v).ljust(w) if i < 3 else str(v).rjust(w)
+                        for i, (v, w) in enumerate(zip(row, widths))))
+    print("\nscore: mean fraction of answers both valid and shortest; perfect: runs "
+          "scoring 100%;\nmin: wall-clock minutes per answer; tokens: generated, "
+          "thinking included; sloc,\nruff, max cc: source lines, lint findings and "
+          "worst cyclomatic complexity (means).")
+
+
+def main():
+    problems = sorted(p.name for p in exams_dir.iterdir() if (p / "problem.md").exists())
+    parser = argparse.ArgumentParser(description="Measure the quality of qcode's local model tiers.")
+    parser.add_argument("tiers", nargs="*", default=["flash-large", "qwen4-35b", "large"],
+                        help="qcode tiers to examine (default: flash-large qwen4-35b large)")
+    parser.add_argument("--problem", default="clever-roman", choices=problems,
+                        help="the exam (default: %(default)s)")
+    parser.add_argument("--runs", type=int, default=3, help="answers per tier (default: 3)")
+    parser.add_argument("--max-tokens", type=int, default=32768,
+                        help="token budget per answer, thinking included (default: 32768)")
+    parser.add_argument("--port", type=int, default=8091, help="server port (default: 8091)")
+    parser.add_argument("--report", nargs="+", metavar="JSON",
+                        help="summarize saved results instead of examining")
+    args = parser.parse_args()
+
+    if args.report:
+        report(args.report)
+        return
+
+    machine = qbench.machine_info()
+    stamp = f"{machine['host']}-{datetime.now():%Y%m%d-%H%M%S}"
+    out_dir = results_root / stamp
+    out_dir.mkdir(parents=True)
+    out = out_dir / "results.json"
+    data = {
+        "machine": machine,
+        "problem": args.problem,
+        "started": datetime.now().isoformat(timespec="seconds"),
+        "max_tokens": args.max_tokens,
+        "tiers": [],
+    }
+    for tier in args.tiers:
+        log(f"== {tier}: starting llama-server on port {args.port}")
+        with qbench.Server(tier, args.port, out_dir / f"llama-server-{tier}.log") as server:
+            entry = {"tier": tier, "server_args": server.args, "runs": []}
+            data["tiers"].append(entry)
+            for run in range(args.runs):
+                result = sit_exam(args.port, args.problem, args.max_tokens,
+                                  out_dir / tier / f"run{run + 1}")
+                entry["runs"].append(result)
+                g = result["grade"]
+                log(f"   run {run + 1}: score {g['score']:.1%} ({g['status']}), "
+                    f"{result['wall_s'] / 60:.1f} min, {result['total_tokens']} tokens, "
+                    f"{result['code']['sloc']} sloc")
+                # Note: saved after each answer, so an interrupted exam keeps its results.
+                out.write_text(json.dumps(data, indent=2) + "\n")
+    log(f"Saved {out}")
+    report([out])
+
+
+if __name__ == "__main__":
+    main()
