@@ -27,6 +27,8 @@ Options:
   --setup      Fit missing models, then exit.
   --status     Show the configured tiers and llama-server status.
   --cleanup    Delete cached unquantized source models, keeping imatrix data.
+  --server-args
+               Print the tier's llama-server arguments, one per line, then exit.
 EOF
 }
 
@@ -56,6 +58,7 @@ force=
 setup=
 status=
 cleanup=
+print_server_args=
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -68,6 +71,7 @@ while [ $# -gt 0 ]; do
     --setup) setup=1 ;;
     --status) status=1 ;;
     --cleanup) cleanup=1 ;;
+    --server-args) print_server_args=1 ;;
     -h|--help) usage; exit ;;
     --) shift; break ;;
     *) break ;;
@@ -443,10 +447,41 @@ stop_managed_server() {
   rm -f "$pid_file" "$model_file"
 }
 
+# Prints the llama-server arguments for a tier, one per line, minus the
+# host and port, so other tools (qbench) can launch exactly what qcode would.
+server_args() { # tier
+  args_kv=$(tier_kv "$1")
+  printf '%s\n' -m "$(tier_model "$1")" -c "$(tier_context "$1")" -ngl 99 \
+    --cache-type-k "$args_kv" --cache-type-v "$args_kv" -np 1 -fa on
+  args_mtp=$(tier_mtp_model "$1")
+  test -z "$args_mtp" ||
+    printf '%s\n' -md "$args_mtp" --spec-type draft-mtp --spec-draft-n-max 5 -ngld 99
+  case "$1" in
+    flash-large|flash-medium)
+      printf '%s\n' --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+        --chat-template-kwargs '{"reasoning_effort":"medium"}' ;;
+    qwen4-35b)
+      # Note: the lazy mmap keeps the n-gram table on disk, reading its rows on
+      # demand. The MTP head is in the model file, so no -md is needed; Unsloth
+      # measured 2 drafted tokens as faster than 3 or 4.
+      printf '%s\n' --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
+        --spec-type draft-mtp --spec-draft-n-max 2 \
+        --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 ;;
+  esac
+  printf '%s\n' --alias "dotfiles-local-llama-$1"
+}
+
+tier_installed() { # tier
+  if is_download_tier "$1"; then
+    downloads_installed "$1"
+  else
+    test -f "$(tier_model "$1")"
+  fi
+}
+
 start_server() {
   requested_model=$(tier_model "$tier")
   requested_context=$(tier_context "$tier")
-  requested_kv=$(tier_kv "$tier")
   server_key="$tier:$requested_model:$requested_context"
   if test -f "$pid_file" && test -f "$model_file" &&
     test "$(cat "$model_file")" = "$server_key" && server_healthy
@@ -460,45 +495,16 @@ start_server() {
 
   mkdir -p "$state_dir"
 
-  mtp_model=$(tier_mtp_model "$tier")
-  if [ -n "$mtp_model" ]; then
-    llama-server -m "$requested_model" -c "$requested_context" -ngl 99 \
-      --cache-type-k "$requested_kv" --cache-type-v "$requested_kv" -np 1 -fa on \
-      -md "$mtp_model" --spec-type draft-mtp --spec-draft-n-max 5 -ngld 99 \
-      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
-      --chat-template-kwargs '{"reasoning_effort":"medium"}' \
-      --alias "dotfiles-local-llama-$tier" \
-      --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
-  else
-    case "$tier" in
-      flash-large|flash-medium)
-        llama-server -m "$requested_model" -c "$requested_context" -ngl 99 \
-          --cache-type-k "$requested_kv" --cache-type-v "$requested_kv" -np 1 -fa on \
-          --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
-          --chat-template-kwargs '{"reasoning_effort":"medium"}' \
-          --alias "dotfiles-local-llama-$tier" \
-          --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
-        ;;
-      qwen4-35b)
-        # Note: the lazy mmap keeps the n-gram table on disk, reading its rows on
-        # demand. The MTP head is in the model file, so no -md is needed; Unsloth
-        # measured 2 drafted tokens as faster than 3 or 4.
-        llama-server -m "$requested_model" -c "$requested_context" -ngl 99 \
-          --cache-type-k "$requested_kv" --cache-type-v "$requested_kv" -np 1 -fa on \
-          --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
-          --spec-type draft-mtp --spec-draft-n-max 2 \
-          --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
-          --alias "dotfiles-local-llama-$tier" \
-          --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
-        ;;
-      *)
-        llama-server -m "$requested_model" -c "$requested_context" -ngl 99 \
-          --cache-type-k "$requested_kv" --cache-type-v "$requested_kv" -np 1 -fa on \
-          --alias "dotfiles-local-llama-$tier" \
-          --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
-        ;;
-    esac
-  fi
+  # Note: one argument per line, so split on newlines only, without globbing.
+  saved_ifs=$IFS
+  IFS='
+'
+  set -f
+  # shellcheck disable=SC2046
+  set -- $(server_args "$tier")
+  set +f
+  IFS=$saved_ifs
+  llama-server "$@" --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
   server_pid=$!
   printf '%s\n' "$server_pid" > "$pid_file"
   printf '%s\n' "$server_key" > "$model_file"
@@ -687,6 +693,12 @@ fi
 
 if [ -n "$cleanup" ]; then
   cleanup_cache
+  exit
+fi
+
+if [ -n "$print_server_args" ]; then
+  tier_installed "$tier" || fail "$tier is not installed; run 'qcode --tier $tier --setup'"
+  server_args "$tier"
   exit
 fi
 
