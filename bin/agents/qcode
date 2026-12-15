@@ -14,15 +14,21 @@ prompts for the machine type and usable model memory, then fits missing
 models. The other tiers download pinned, pre-quantized Unsloth GGUFs.
 
 Options:
-  --tier TIER  Select tier:
+  --tier TIER  Select a role or a tier. The roles are set per machine (see
+               --status); the default is smart.
+                 smart         The machine's most capable tier
+                 fast          The machine's quickest useful tier
+               Tiers:
                  flash-large   Qwen3.8-Flash-Next 125B MoE (128k context)
-                 flash-medium  Qwen3.8-Flash-Next 125B MoE (64k context)
                  qwen4-35b     Qwen4-35B-A3B MoE, UD-Q4_K_XL (128k context)
                  qwen4-35b-low Qwen4-35B-A3B with low reasoning effort (128k context)
-                 large         Local fit (up to 128k context; default)
+                 large         Local fit (up to 128k context)
                  medium        Local fit (up to 64k context)
                  small         Local fit (32k context; short answers)
-               Aliases: flash, flash-128k -> flash-large; flash-64k -> flash-medium
+                 strata        Whatever model a running Strata server has loaded
+                               (strata_url in the config; default port 8080)
+               Aliases: flash, flash-128k -> flash-large; balanced -> medium
+               Tiers tried and dropped are listed in docs/local-models.md.
   -y, --yes    Do not ask before fitting missing models.
   --force      Allow another local Qwen session to use the same server.
   --setup      Fit missing models, then exit.
@@ -53,7 +59,7 @@ pid_file="$state_dir/llama-server.pid"
 model_file="$state_dir/llama-server.model"
 log_file="$state_dir/llama-server.log"
 port=8080
-tier=large
+tier=smart
 yes=
 force=
 setup=
@@ -80,18 +86,22 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Normalize tier aliases
+# Normalize tier aliases; the roles resolve once the machine config is loaded.
 case "$tier" in
-  smart) tier=large ;;
   balanced) tier=medium ;;
-  fast) tier=small ;;
   flash|flash-128k) tier=flash-large ;;
-  flash-64k) tier=flash-medium ;;
 esac
 
+valid_tier() {
+  case "$1" in
+    large|medium|small|flash-large|qwen4-35b|qwen4-35b-low|strata) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 case "$tier" in
-  large|medium|small|flash-large|flash-medium|qwen4-35b|qwen4-35b-low) ;;
-  *) fail "unknown tier: $tier" ;;
+  smart|fast) ;;
+  *) valid_tier "$tier" || fail "unknown tier: $tier" ;;
 esac
 
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -122,8 +132,6 @@ find_qwen() {
 }
 
 qwen_bin=$(find_qwen) || fail "Qwen Code is not installed; run 'pack install --with ai' first"
-has shoehorn || fail "shoehorn is not installed; run 'pack install --with ai' first"
-has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
 has curl || fail "curl is required"
 # Note: checked up front, since a missing checksum tool must not be mistaken
 # for a checksum mismatch and delete a downloaded shard.
@@ -162,6 +170,9 @@ small_context=$small_context
 kv=$kv
 medium_budget=$medium_budget
 reserve=$reserve
+smart_tier=$smart_tier
+fast_tier=$fast_tier
+strata_url=$strata_url
 EOF
   mv "$config.tmp" "$config"
 }
@@ -171,6 +182,10 @@ hardware_defaults() {
   case "$backend" in
     macos)
       if [ "$memory_gib" -ge 64 ]; then
+        # Note: chosen by qbench and qexam on a 128 GiB M4 Max; see
+        # docs/local-models.md for the tiers that lost and why.
+        : "${smart_tier:=flash-large}"
+        : "${fast_tier:=qwen4-35b-low}"
         : "${large_repo:=empero-ai/Qwen3.8-35B-A3B-Distill-GGUF}"
         : "${medium_repo:=empero-ai/Qwen3.8-9B-Distill-GGUF}"
         : "${small_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
@@ -183,6 +198,11 @@ hardware_defaults() {
       : "${reserve:=12GiB}"
       ;;
     nvidia)
+      # Note: Strata (run separately) fits far larger MoE models than an
+      # NVIDIA card holds, by streaming experts from system RAM; switch models
+      # in Strata itself. The fitted tiers remain for machines without it.
+      : "${smart_tier:=strata}"
+      : "${fast_tier:=strata}"
       if [ "$memory_gib" -le 15 ]; then
         : "${large_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
         : "${medium_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
@@ -208,6 +228,9 @@ hardware_defaults() {
   : "${medium_context:=65536}"
   : "${small_context:=32768}"
   : "${medium_budget:=}"
+  : "${smart_tier:=large}"
+  : "${fast_tier:=small}"
+  : "${strata_url:=http://127.0.0.1:8080/v1}"
 }
 
 test -f "$config" || configure_hardware
@@ -220,9 +243,15 @@ small_repo=${small_repo:-${fast_repo:-}}
 medium_budget=${medium_budget:-${balanced_budget:-}}
 hardware_defaults
 
+case "$tier" in
+  smart) tier=$smart_tier ;;
+  fast) tier=$fast_tier ;;
+esac
+valid_tier "$tier" || fail "unknown tier in $config: $tier"
+
 # Note: tiers with a download manifest skip shoehorn and fetch pinned files.
 is_download_tier() {
-  case "$1" in flash-large|flash-medium|qwen4-35b|qwen4-35b-low) return 0 ;; *) return 1 ;; esac
+  case "$1" in flash-large|qwen4-35b|qwen4-35b-low) return 0 ;; *) return 1 ;; esac
 }
 
 tier_repo() {
@@ -230,14 +259,14 @@ tier_repo() {
     large) printf '%s\n' "$large_repo" ;;
     medium) printf '%s\n' "$medium_repo" ;;
     small) printf '%s\n' "$small_repo" ;;
-    flash-large|flash-medium) printf '%s\n' "unsloth/Qwen3.8-Flash-Next-GGUF" ;;
+    flash-large) printf '%s\n' "unsloth/Qwen3.8-Flash-Next-GGUF" ;;
     qwen4-35b|qwen4-35b-low) printf '%s\n' "unsloth/Qwen4-35B-A3B-GGUF" ;;
   esac
 }
 
 tier_label() {
   case "$1" in
-    flash-large|flash-medium) printf '%s\n' "Qwen3.8-Flash-Next" ;;
+    flash-large) printf '%s\n' "Qwen3.8-Flash-Next" ;;
     qwen4-35b|qwen4-35b-low) printf '%s\n' "Qwen4-35B-A3B" ;;
     *) printf '%s\n' "Qwen3.8" ;;
   esac
@@ -250,7 +279,6 @@ tier_budget() {
 tier_context() {
   case "$1" in
     flash-large|qwen4-35b|qwen4-35b-low) printf '%s\n' 131072 ;;
-    flash-medium) printf '%s\n' 65536 ;;
     large) printf '%s\n' "$large_context" ;;
     medium) printf '%s\n' "$medium_context" ;;
     small) printf '%s\n' "$small_context" ;;
@@ -259,7 +287,7 @@ tier_context() {
 
 tier_kv() {
   case "$1" in
-    flash-large|flash-medium|qwen4-35b|qwen4-35b-low) printf '%s\n' q8_0 ;;
+    flash-large|qwen4-35b|qwen4-35b-low) printf '%s\n' q8_0 ;;
     *) printf '%s\n' "$kv" ;;
   esac
 }
@@ -268,14 +296,14 @@ tier_kv() {
 # never splice two revisions of a shard together the way a mutable branch would.
 download_commit() {
   case "$1" in
-    flash-large|flash-medium) printf '%s\n' 766911a6b7369840a91dbcd95f9f997acaab6cd6 ;;
+    flash-large) printf '%s\n' 766911a6b7369840a91dbcd95f9f997acaab6cd6 ;;
     qwen4-35b|qwen4-35b-low) printf '%s\n' 3260a77d6f04ad2a5b227b1915b6a1d148140fad ;;
   esac
 }
 
 download_dir() {
   case "$1" in
-    flash-large|flash-medium) printf '%s\n' "$models/qwen38-flash-next" ;;
+    flash-large) printf '%s\n' "$models/qwen38-flash-next" ;;
     qwen4-35b|qwen4-35b-low) printf '%s\n' "$models/qwen4-35b-a3b" ;;
   esac
 }
@@ -286,7 +314,7 @@ download_url() {
 
 download_description() {
   case "$1" in
-    flash-large|flash-medium) printf '%s\n' "Qwen3.8-Flash-Next (UD-Q3_K_XL, ~90GB)" ;;
+    flash-large) printf '%s\n' "Qwen3.8-Flash-Next (UD-Q3_K_XL, ~90GB)" ;;
     qwen4-35b|qwen4-35b-low) printf '%s\n' "Qwen4-35B-A3B (UD-Q4_K_XL, ~36GB)" ;;
   esac
 }
@@ -297,7 +325,7 @@ download_description() {
 #     jq -r '.[] | "\(.path) \(.size) \(.lfs.oid)"'
 download_manifest() {
   case "$1" in
-    flash-large|flash-medium)
+    flash-large)
       cat <<'EOF'
 UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf 10946624 f2ef4328929d8b8c8930e2856eef52128dd4ce3425302f04bc3c657431cc4c49
 UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00002-of-00003.gguf 49983253824 7d230e7c9421d868b89eebaf23033af0ea1a4e046956df00fb156814fb62346e
@@ -318,7 +346,7 @@ EOF
 
 tier_model() {
   case "$1" in
-    flash-large|flash-medium)
+    flash-large)
       printf '%s/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf\n' "$(download_dir "$1")" ;;
     qwen4-35b|qwen4-35b-low)
       printf '%s/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n' "$(download_dir "$1")" ;;
@@ -338,7 +366,7 @@ tier_model() {
 tier_mtp_model() {
   printf '\n'
   # case "$1" in
-  #   flash-large|flash-medium)
+  #   flash-large)
   #     printf '%s/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf\n' "$(download_dir "$1")" ;;
   #   *)
   #     printf '\n' ;;
@@ -409,6 +437,7 @@ fit_missing_models() {
       missing="${missing}${missing:+ }${requested_tier}"
   done
   test -z "$missing" && return
+  has shoehorn || fail "shoehorn is not installed; run 'pack install --with ai' first"
 
   if [ -z "$yes" ]; then
     test -t 0 || fail "model setup needs an interactive terminal; rerun with -y"
@@ -458,7 +487,7 @@ server_args() { # tier
   test -z "$args_mtp" ||
     printf '%s\n' -md "$args_mtp" --spec-type draft-mtp --spec-draft-n-max 5 -ngld 99
   case "$1" in
-    flash-large|flash-medium)
+    flash-large)
       printf '%s\n' --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
         --chat-template-kwargs '{"reasoning_effort":"medium"}' ;;
     qwen4-35b|qwen4-35b-low)
@@ -483,6 +512,7 @@ tier_installed() { # tier
 }
 
 start_server() {
+  has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
   requested_model=$(tier_model "$tier")
   requested_context=$(tier_context "$tier")
   server_key="$tier:$requested_model:$requested_context"
@@ -523,13 +553,12 @@ start_server() {
   done
 }
 
-configure_qwen() {
+configure_qwen() { # context base_url model_id name
   settings="$HOME/.qwen/settings.json"
   mkdir -p "$(dirname "$settings")"
-  node - "$settings" "$1" "$tier" "$(tier_label "$tier")" <<'EOF'
+  node - "$settings" "$tier" "$@" <<'EOF'
 const fs = require('fs');
-const [settings, context, tier, label] = process.argv.slice(2);
-const id = `dotfiles-local-llama-${tier}`;
+const [settings, tier, context, baseUrl, id, name] = process.argv.slice(2);
 let config = {};
 try {
   config = JSON.parse(fs.readFileSync(settings, 'utf8'));
@@ -554,8 +583,8 @@ config.modelProviders.openai = providers.filter(
 );
 config.modelProviders.openai.push({
   id,
-  name: `Local ${label} ${tier} (llama.cpp)`,
-  baseUrl: 'http://127.0.0.1:8080/v1',
+  name,
+  baseUrl,
   envKey: 'DOTFILES_LOCAL_LLM_KEY',
   generationConfig: {
     contextWindowSize: Number(context),
@@ -655,10 +684,34 @@ cleanup_cache() {
   fi
 }
 
+# Prints the loaded model's id and context length, one per line, from a
+# running Strata server.
+strata_model() {
+  models=$(curl -fs --connect-timeout 2 --max-time 10 "$strata_url/models") || return 1
+  printf '%s' "$models" | node -e '
+const list = JSON.parse(require("fs").readFileSync(0, "utf8")).data ?? [];
+const model = list.find(m => (m.status?.value ?? "loaded") === "loaded");
+if (!model) process.exit(1);
+console.log(model.id);
+console.log(model.context_length ?? model.max_model_len ?? model.meta?.n_ctx ?? 131072);
+'
+}
+
 show_status() {
   printf 'Backend: %s, model memory: %s GiB, reserve: %s\n' \
     "$backend" "$memory_gib" "$reserve"
-  for requested_tier in flash-large flash-medium qwen4-35b qwen4-35b-low large medium small; do
+  printf 'Roles: smart -> %s, fast -> %s\n' "$smart_tier" "$fast_tier"
+  case " $smart_tier $fast_tier " in
+    *" strata "*)
+      if strata_info=$(strata_model); then
+        printf 'Strata: %s serves %s (%sk context)\n' "$strata_url" \
+          "$(printf '%s\n' "$strata_info" | sed -n 1p)" \
+          "$(($(printf '%s\n' "$strata_info" | sed -n 2p) / 1024))"
+      else
+        printf 'Strata: no model loaded at %s\n' "$strata_url"
+      fi ;;
+  esac
+  for requested_tier in flash-large qwen4-35b qwen4-35b-low large medium small; do
     model=$(tier_model "$requested_tier")
     model_context=$(tier_context "$requested_tier")
     if is_download_tier "$requested_tier"; then
@@ -699,7 +752,28 @@ if [ -n "$cleanup" ]; then
   exit
 fi
 
+# Note: Strata runs its own server, so qcode only points Qwen Code at it, using
+# the server's own model id, which Strata may route requests by.
+if [ "$tier" = strata ]; then
+  test -z "$print_server_args" || fail "the strata tier uses Strata's own server"
+  test -z "$setup" || exit 0
+  strata_info=$(strata_model) ||
+    fail "no model loaded at $strata_url; start Strata first, or set strata_url in $config"
+  model_id=$(printf '%s\n' "$strata_info" | sed -n 1p)
+  configure_qwen "$(printf '%s\n' "$strata_info" | sed -n 2p)" "$strata_url" \
+    "$model_id" "Strata $model_id"
+  printf 'qcode: using %s from Strata at %s\n' "$model_id" "$strata_url" >&2
+  DOTFILES_LOCAL_LLM_KEY=local \
+  OPENAI_API_KEY=local \
+  OPENAI_BASE_URL="$strata_url" \
+  OPENAI_MODEL="$model_id" \
+  QWEN_MODEL="$model_id" \
+  QWEN_STREAM_MAX_LIFETIME_MS=0 \
+  exec "$qwen_bin" --model "$model_id" "$@"
+fi
+
 if [ -n "$print_server_args" ]; then
+  has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
   tier_installed "$tier" || fail "$tier is not installed; run 'qcode --tier $tier --setup'"
   server_args "$tier"
   exit
@@ -746,7 +820,8 @@ if [ -z "$force" ]; then
 fi
 
 start_server
-configure_qwen "$(tier_context "$tier")"
+configure_qwen "$(tier_context "$tier")" "http://127.0.0.1:$port/v1" \
+  "dotfiles-local-llama-$tier" "Local $(tier_label "$tier") $tier (llama.cpp)"
 
 # Note: the small tier is for short answers; cap output so runaway text is cut off early.
 test "$tier" != small || export QWEN_CODE_MAX_OUTPUT_TOKENS=1024
