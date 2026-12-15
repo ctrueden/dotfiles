@@ -26,6 +26,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import tokenize
 import urllib.request
@@ -306,13 +307,13 @@ def qwen_usage(home):
     }
 
 
-def sit_agentic(target, problem, args, run_dir):
-    """Qwen Code, headless and auto-approving, in an empty sandboxed folder."""
+def sandboxed_qwen(run_dir):
+    """The command and environment to run Qwen Code sandboxed in a run folder,
+    whose home, work and tmp folders this creates."""
     qwen = find_qwen()
     if not qwen:
         fail("Qwen Code is not installed; run 'pack install --with ai' first")
-    node = shutil.which("node")
-    tools = [path for path in (qwen, node) if path]
+    tools = [path for path in (qwen, shutil.which("node")) if path]
     home, work, tmp = run_dir / "home", run_dir / "work", run_dir / "tmp"
     for d in (home / ".qwen", work, tmp):
         d.mkdir(parents=True, exist_ok=True)
@@ -325,16 +326,43 @@ def sit_agentic(target, problem, args, run_dir):
     else:
         fail("agentic exams need a sandbox to hide the answers: "
              "sandbox-exec (macOS) or bubblewrap (bwrap, Linux)")
-    settings = qwen_settings(target["name"], target["base_url"], target["model_id"],
-                             target["context"], args.max_output)
-    (home / ".qwen" / "settings.json").write_text(json.dumps(settings, indent=2))
-    statement = (exams_dir / problem / "problem.md").read_text() + AGENT_SUFFIX
     path = [str(Path(os.path.realpath(t)).parent) for t in tools]
     path += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     env = {
         "HOME": str(home), "TMPDIR": str(tmp), "USER": os.environ.get("USER", ""),
         "PATH": ":".join(dict.fromkeys(path)),
         "LANG": "en_US.UTF-8", "TERM": "dumb",
+    }
+    return [*sandbox, qwen], env
+
+
+def check_sandbox():
+    """Fails unless Qwen Code starts in the sandbox, before any model loads."""
+    with tempfile.TemporaryDirectory(prefix="qexam-") as folder:
+        run_dir = Path(folder)
+        command, env = sandboxed_qwen(run_dir)
+        try:
+            check = subprocess.run([*command, "--version"], cwd=run_dir / "work", env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            fail("Qwen Code did not start in the sandbox within 60 seconds")
+    if check.returncode:
+        hint = ("\nTo let bwrap create user namespaces, run 'pack install --with ai'."
+                if "bwrap: setting up uid map" in check.stdout else "")
+        fail(f"Qwen Code cannot start in the sandbox (exit {check.returncode}):\n"
+             f"{check.stdout.strip()[-2000:]}{hint}")
+
+
+def sit_agentic(target, problem, args, run_dir):
+    """Qwen Code, headless and auto-approving, in an empty sandboxed folder."""
+    command, env = sandboxed_qwen(run_dir)
+    home, work = run_dir / "home", run_dir / "work"
+    settings = qwen_settings(target["name"], target["base_url"], target["model_id"],
+                             target["context"], args.max_output)
+    (home / ".qwen" / "settings.json").write_text(json.dumps(settings, indent=2))
+    statement = (exams_dir / problem / "problem.md").read_text() + AGENT_SUFFIX
+    env |= {
         "DOTFILES_LOCAL_LLM_KEY": "local", "OPENAI_API_KEY": "local",
         "OPENAI_BASE_URL": target["base_url"],
         "OPENAI_MODEL": target["model_id"],
@@ -347,7 +375,7 @@ def sit_agentic(target, problem, args, run_dir):
     started = time.monotonic()
     with open(run_dir / "transcript.txt", "w") as transcript:
         process = subprocess.Popen(
-            [*sandbox, qwen, "--approval-mode", "yolo",
+            [*command, "--approval-mode", "yolo",
              "--model", target["model_id"], statement],
             cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=transcript,
             stderr=subprocess.STDOUT, start_new_session=True)
@@ -369,9 +397,14 @@ def sit_agentic(target, problem, args, run_dir):
         return int(after.get(name, 0) - before.get(name, 0))
 
     solution = work / "solution.py"
+    usage = qwen_usage(home)
+    if (status not in ("exit 0", "time limit") and not usage.get("requests")
+            and not solution.exists()):
+        # Note: the model never answered, so a score would be misleading.
+        output = (run_dir / "transcript.txt").read_text(errors="replace").strip()
+        fail(f"Qwen Code failed ({status}) before the model answered:\n{output[-2000:]}")
     if not solution.exists():
         solution.write_text("")
-    usage = qwen_usage(home)
     # Note: without llama-server's counters (an external server), the token
     # counts come from Qwen Code's own usage record instead.
     result = {
@@ -502,6 +535,9 @@ def main():
     if args.report:
         report(args.report)
         return
+
+    if args.mode == "agentic":
+        check_sandbox()
 
     machine = qbench.machine_info()
     stamp = f"{machine['host']}-{datetime.now():%Y%m%d-%H%M%S}"
