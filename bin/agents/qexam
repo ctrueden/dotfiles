@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
 
 """
-Measures the quality of qcode's local model tiers with single-shot exams.
+Measures the quality of qcode's local model tiers with one-shot exams.
 
-For each tier, launches llama-server exactly as qcode would (via qbench), sends
-a problem statement from lib/qexam/<problem>/problem.md, extracts the Python
-solution from the reply, and grades it with that problem's grade.py against a
-hidden answer key. Records the score, wall-clock and token cost of the answer,
-and simple code metrics: source lines, ruff findings and cyclomatic complexity.
+For each tier, launches llama-server exactly as qcode would (via qbench) and
+poses a problem from lib/qexam/<problem>/problem.md, with no one to answer
+questions. In the default agentic mode, Qwen Code works headless in an empty,
+sandboxed folder, where it can write and run code until it is satisfied; in
+chat mode, one request must answer with the code. Either way, the solution is
+graded with that problem's grade.py against a hidden answer key. Records the
+score, wall-clock and token cost, and simple code metrics: source lines, ruff
+findings and cyclomatic complexity.
 """
 
 import argparse
 import ast
 import io
 import json
+import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import time
 import tokenize
+import urllib.request
 from datetime import datetime
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -85,6 +91,9 @@ def uvx(*args):
 
 def code_metrics(path):
     code = path.read_text()
+    if not code.strip():
+        # Note: no answer has no code metrics, rather than zero findings.
+        return {"sloc": None}
     metrics = {"sloc": source_lines(code)}
     ruff = uvx("ruff", "check", "--isolated", "--select", RUFF_RULES,
                "--output-format", "json", "--exit-zero", str(path))
@@ -109,15 +118,39 @@ def count_tokens(port, text):
     return len(qbench.request(port, "/tokenize", {"content": text})["tokens"])
 
 
-def sit_exam(port, problem, max_tokens, run_dir):
-    statement = (exams_dir / problem / "problem.md").read_text()
+CHAT_SUFFIX = """
+Reply with your complete solution as a single ```python code block. There is
+no one to answer questions, so make reasonable decisions where needed.
+"""
+
+AGENT_SUFFIX = """
+Work in the current directory, which starts empty. Write your solution to
+`solution.py` there. You may run Python (`python3`) as much as you like to
+test it. There is no one to answer questions, so make reasonable decisions
+where needed, and finish once solution.py is complete and correct.
+"""
+
+
+def grade_solution(problem, solution, run_dir):
+    grader = subprocess.run([sys.executable, "-I", str(exams_dir / problem / "grade.py"),
+                             str(solution)], capture_output=True, text=True)
+    if grader.returncode != 0:
+        fail(f"grader failed on {solution}:\n{grader.stderr}")
+    (run_dir / "grade.json").write_text(grader.stdout)
+    return json.loads(grader.stdout)
+
+
+def sit_chat(port, problem, args, run_dir):
+    """One chat request, no tools: the reply must hold the solution."""
+    statement = (exams_dir / problem / "problem.md").read_text() + CHAT_SUFFIX
     payload = {
         "messages": [{"role": "user", "content": statement}],
-        "max_tokens": max_tokens,
+        "max_tokens": args.max_tokens,
         "cache_prompt": False,
     }
     started = time.monotonic()
-    response = qbench.request(port, "/v1/chat/completions", payload, timeout=7200)
+    response = qbench.request(port, "/v1/chat/completions", payload,
+                              timeout=args.time_limit * 60)
     wall = time.monotonic() - started
     message = response["choices"][0]["message"]
     content = message.get("content") or ""
@@ -137,14 +170,174 @@ def sit_exam(port, problem, max_tokens, run_dir):
         "answer_tokens": count_tokens(port, content),
         "gen_tps": timings.get("predicted_per_second"),
     }
-    grader = subprocess.run([sys.executable, "-I", str(exams_dir / problem / "grade.py"),
-                             str(solution)], capture_output=True, text=True)
-    if grader.returncode != 0:
-        fail(f"grader failed on {solution}:\n{grader.stderr}")
-    result["grade"] = json.loads(grader.stdout)
-    (run_dir / "grade.json").write_text(grader.stdout)
+    result["grade"] = grade_solution(problem, solution, run_dir)
     result["code"] = code_metrics(solution)
     return result
+
+
+def server_metrics(port):
+    """llama-server's cumulative token counters (needs --metrics)."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/metrics")
+    with urllib.request.urlopen(req, timeout=30) as response:
+        text = response.read().decode()
+    counters = {}
+    for line in text.splitlines():
+        if line.startswith("llamacpp:") and " " in line:
+            name, value = line.split(" ", 1)
+            counters[name.removeprefix("llamacpp:")] = float(value)
+    return counters
+
+
+def sandbox_profile(run_dir):
+    """A sandbox-exec profile: no reading the home folder, code checkouts or
+    shared temp folders (where answers and earlier exams live), writes only in
+    the run folder, and network only to the local model server."""
+    home = os.path.realpath(Path.home())
+    run = os.path.realpath(run_dir)
+    hidden = [home, "/Volumes", "/Users", "/private/tmp", "/private/var/folders"]
+    rules = ["(version 1)", "(allow default)"]
+    rules += [f'(deny file-read* (subpath "{p}"))' for p in hidden]
+    rules += [f'(allow file-read* (subpath "{run}"))',
+              # Note: resolving a path stats each folder above it, which shows
+              # their names but not what else is inside them.
+              "(allow file-read-metadata "
+              + " ".join(f'(literal "{p}")' for p in Path(run).parents) + ")",
+              "(deny file-write*)",
+              f'(allow file-write* (subpath "{run}") (subpath "/dev"))',
+              "(deny network*)",
+              '(allow network* (remote ip "localhost:*") (remote unix-socket))']
+    return "\n".join(rules) + "\n"
+
+
+def qwen_settings(tier, port, context, max_output):
+    model_id = f"dotfiles-local-llama-{tier}"
+    return {
+        "security": {"auth": {"selectedType": "openai"}},
+        "model": {"name": model_id},
+        "tools": {"approvalMode": "yolo"},
+        "ui": {"autoModeAcknowledged": True},
+        "general": {"disableAutoUpdate": True},
+        "telemetry": {"enabled": False},
+        # Note: the generation settings mirror qcode's configure_qwen, so that
+        # the exam measures the models as qcode actually runs them.
+        "modelProviders": {"openai": [{
+            "id": model_id,
+            "name": f"qexam {tier}",
+            "baseUrl": f"http://127.0.0.1:{port}/v1",
+            "envKey": "DOTFILES_LOCAL_LLM_KEY",
+            "generationConfig": {
+                "contextWindowSize": context,
+                "maxOutputTokens": max_output,
+                "timeout": 300000,
+                "streamIdleTimeoutMs": 600000,
+            },
+        }]},
+    }
+
+
+def qwen_usage(home):
+    """Turns, tool calls and thinking tokens from Qwen Code's usage record."""
+    record = home / ".qwen" / "usage_record.jsonl"
+    if not record.exists():
+        return {}
+    last = [line for line in record.read_text().splitlines() if line.strip()][-1]
+    usage = json.loads(last)
+    models = usage.get("models", {}).values()
+    tools = usage.get("tools", {})
+    return {
+        "requests": sum(m.get("requests", 0) for m in models),
+        "thinking_tokens": sum(m.get("thoughtsTokens", 0) for m in models),
+        "context_tokens": sum(m.get("inputTokens", 0) for m in models),
+        "tool_calls": tools.get("totalCalls"),
+        "tool_failures": tools.get("totalFail"),
+        "tools_by_name": {name: t.get("count") for name, t in tools.get("byName", {}).items()},
+    }
+
+
+def sit_agentic(port, problem, args, run_dir, tier, context):
+    """Qwen Code, headless and auto-approving, in an empty sandboxed folder."""
+    qwen = shutil.which("qwen")
+    if not qwen:
+        fail("Qwen Code is not installed; run 'pack install --with ai' first")
+    if not shutil.which("sandbox-exec"):
+        fail("agentic exams need macOS sandbox-exec to hide the answers")
+    home, work, tmp = run_dir / "home", run_dir / "work", run_dir / "tmp"
+    for d in (home / ".qwen", work, tmp):
+        d.mkdir(parents=True, exist_ok=True)
+    settings = qwen_settings(tier, port, context, args.max_output)
+    (home / ".qwen" / "settings.json").write_text(json.dumps(settings, indent=2))
+    profile = run_dir / "sandbox.sb"
+    profile.write_text(sandbox_profile(run_dir))
+    statement = (exams_dir / problem / "problem.md").read_text() + AGENT_SUFFIX
+    env = {
+        "HOME": str(home), "TMPDIR": str(tmp), "USER": os.environ.get("USER", ""),
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "LANG": "en_US.UTF-8", "TERM": "dumb",
+        "DOTFILES_LOCAL_LLM_KEY": "local", "OPENAI_API_KEY": "local",
+        "OPENAI_BASE_URL": f"http://127.0.0.1:{port}/v1",
+        "OPENAI_MODEL": settings["model"]["name"],
+    }
+    before = server_metrics(port)
+    started = time.monotonic()
+    with open(run_dir / "transcript.txt", "w") as transcript:
+        process = subprocess.Popen(
+            ["sandbox-exec", "-f", str(profile), qwen, "--approval-mode", "yolo",
+             "--model", settings["model"]["name"], statement],
+            cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=transcript,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            process.wait(timeout=args.time_limit * 60)
+            status = f"exit {process.returncode}"
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            status = "time limit"
+    wall = time.monotonic() - started
+    after = server_metrics(port)
+
+    def delta(name):
+        return int(after.get(name, 0) - before.get(name, 0))
+
+    solution = work / "solution.py"
+    if not solution.exists():
+        solution.write_text("")
+    result = {
+        "wall_s": round(wall, 1),
+        "finish": status,
+        "total_tokens": delta("tokens_predicted_total"),
+        "prompt_tokens": delta("prompt_tokens_total"),
+    }
+    result.update(qwen_usage(home))
+    result["grade"] = grade_solution(problem, solution, run_dir)
+    result["code"] = code_metrics(solution)
+    return result
+
+
+def battery_percent():
+    """The battery charge on a Mac, or None without one."""
+    if not shutil.which("pmset"):
+        return None
+    out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+    match = re.search(r"(\d+)%", out)
+    return int(match.group(1)) if match else None
+
+
+def wait_for_battery(low, high):
+    """Waits for the battery to recharge to `high` percent if it is under `low`.
+
+    Note: a loaded but idle llama-server draws little, so it stays up meanwhile.
+    """
+    charge = battery_percent()
+    if charge is None or charge >= low:
+        return
+    log(f"   battery at {charge}%; pausing until it recharges to {high}%")
+    while (charge := battery_percent()) is not None and charge < high:
+        time.sleep(60)
+    log(f"   battery at {charge}%; resuming")
 
 
 def mean(values):
@@ -165,25 +358,27 @@ def report(paths):
             runs = tier["runs"]
             scores = [r["grade"]["score"] for r in runs]
             rows.append([
-                host, data["problem"], tier["tier"], len(runs),
+                host, f'{data["problem"]}/{data.get("mode", "chat")}', tier["tier"], len(runs),
                 fmt(mean(scores), ".1%"),
                 f"{sum(s == 1.0 for s in scores)}/{len(runs)}",
                 fmt(mean(r["wall_s"] for r in runs) / 60, ".1f"),
                 fmt(mean(r["total_tokens"] for r in runs), ".0f"),
+                fmt(mean(r.get("requests") for r in runs), ".0f"),
                 fmt(mean(r["code"]["sloc"] for r in runs), ".0f"),
                 fmt(mean(r["code"].get("ruff_findings") for r in runs), ".1f"),
                 fmt(mean(r["code"].get("max_complexity") for r in runs), ".1f"),
             ])
     header = ["host", "problem", "tier", "n", "score", "perfect",
-              "min", "tokens", "sloc", "ruff", "max cc"]
+              "min", "tokens", "turns", "sloc", "ruff", "max cc"]
     widths = [max(len(str(r[i])) for r in [header, *rows]) for i in range(len(header))]
     for row in [header, *rows]:
         print("  ".join(str(v).ljust(w) if i < 3 else str(v).rjust(w)
                         for i, (v, w) in enumerate(zip(row, widths))))
-    print("\nscore: mean fraction of answers both valid and shortest; perfect: runs "
-          "scoring 100%;\nmin: wall-clock minutes per answer; tokens: generated, "
-          "thinking included; sloc,\nruff, max cc: source lines, lint findings and "
-          "worst cyclomatic complexity (means).")
+    print("""
+score: mean fraction of answers both valid and shortest; perfect: runs scoring 100%
+min: wall-clock minutes per answer; tokens: generated, thinking included
+turns: model requests (agentic only)
+sloc, ruff, max cc: source lines, lint findings and worst cyclomatic complexity""")
 
 
 def main():
@@ -194,9 +389,19 @@ def main():
     parser.add_argument("--problem", default="clever-roman", choices=problems,
                         help="the exam (default: %(default)s)")
     parser.add_argument("--runs", type=int, default=3, help="answers per tier (default: 3)")
-    parser.add_argument("--max-tokens", type=int, default=32768,
-                        help="token budget per answer, thinking included (default: 32768)")
+    parser.add_argument("--mode", choices=["agentic", "chat"], default="agentic",
+                        help="agentic: Qwen Code with tools; chat: one request (default: agentic)")
+    parser.add_argument("--time-limit", type=float, default=60,
+                        help="minutes allowed per answer (default: 60)")
+    parser.add_argument("--max-tokens", type=int, default=65536,
+                        help="chat mode: token budget, thinking included (default: 65536)")
+    parser.add_argument("--max-output", type=int, default=4096,
+                        help="agentic mode: Qwen Code's maxOutputTokens, as qcode sets it "
+                             "(default: 4096; in testing it did not cap thinking)")
     parser.add_argument("--port", type=int, default=8091, help="server port (default: 8091)")
+    parser.add_argument("--battery", type=int, nargs=2, default=[30, 80], metavar=("LOW", "HIGH"),
+                        help="before each answer, if the battery is under LOW percent, "
+                             "wait until it recharges to HIGH (default: 30 80; 0 0 disables)")
     parser.add_argument("--report", nargs="+", metavar="JSON",
                         help="summarize saved results instead of examining")
     args = parser.parse_args()
@@ -213,21 +418,31 @@ def main():
     data = {
         "machine": machine,
         "problem": args.problem,
+        "mode": args.mode,
         "started": datetime.now().isoformat(timespec="seconds"),
         "max_tokens": args.max_tokens,
+        "max_output": args.max_output,
+        "time_limit_min": args.time_limit,
         "tiers": [],
     }
     for tier in args.tiers:
         log(f"== {tier}: starting llama-server on port {args.port}")
-        with qbench.Server(tier, args.port, out_dir / f"llama-server-{tier}.log") as server:
+        with qbench.Server(tier, args.port, out_dir / f"llama-server-{tier}.log",
+                           extra_args=["--metrics"]) as server:
             entry = {"tier": tier, "server_args": server.args, "runs": []}
             data["tiers"].append(entry)
+            context = int(qbench.arg_value(server.args, "-c") or 0)
             for run in range(args.runs):
-                result = sit_exam(args.port, args.problem, args.max_tokens,
-                                  out_dir / tier / f"run{run + 1}")
+                wait_for_battery(*args.battery)
+                run_dir = out_dir / tier / f"run{run + 1}"
+                if args.mode == "agentic":
+                    result = sit_agentic(args.port, args.problem, args, run_dir, tier, context)
+                else:
+                    result = sit_chat(args.port, args.problem, args, run_dir)
                 entry["runs"].append(result)
                 g = result["grade"]
-                log(f"   run {run + 1}: score {g['score']:.1%} ({g['status']}), "
+                log(f"   run {run + 1}: score {g['score']:.1%} ({g['status']}, "
+                    f"{result['finish']}), "
                     f"{result['wall_s'] / 60:.1f} min, {result['total_tokens']} tokens, "
                     f"{result['code']['sloc']} sloc")
                 # Note: saved after each answer, so an interrupted exam keeps its results.

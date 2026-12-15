@@ -107,8 +107,9 @@ def request(port, path, payload=None, timeout=1800):
 class Server:
     """A llama-server for one tier, with its peak resident memory sampled."""
 
-    def __init__(self, tier, port, log_path):
+    def __init__(self, tier, port, log_path, extra_args=()):
         self.args = server_args(tier)
+        self.extra_args = list(extra_args)
         self.port = port
         self.log_path = log_path
         self.process = None
@@ -121,7 +122,8 @@ class Server:
         self.log_file = open(self.log_path, "w")
         started = time.monotonic()
         self.process = subprocess.Popen(
-            ["llama-server", *self.args, "--host", "127.0.0.1", "--port", str(self.port)],
+            ["llama-server", *self.args, *self.extra_args,
+             "--host", "127.0.0.1", "--port", str(self.port)],
             stdout=self.log_file, stderr=subprocess.STDOUT)
         try:
             self._wait_ready(started)

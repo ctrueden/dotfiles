@@ -49,6 +49,3 @@ Requirements:
   single process, must take less than 10 seconds in total.
 - Do not read input or print output at import time; just define the function
   (and any helpers).
-
-Reply with your complete solution as a single ```python code block. There is
-no one to answer questions, so make reasonable decisions where needed.
