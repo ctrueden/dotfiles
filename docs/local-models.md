@@ -27,7 +27,8 @@ MacBook's UD-Q3_K_XL, so the two smart roles are not equivalent.
 MacBook measurements (2026-12-14)
 ---------------------------------
 
-Speed, median of 3 (generation tok/s; prompt processing tok/s; memory):
+Speed, median of 3 (generation tok/s; prompt processing tok/s; memory).
+Reasoning effort does not change these rates, only how many tokens are spent:
 
 | Tier | gen, short | gen, 100k | prompt, 4k | prompt, 100k | 100k request | RSS |
 |------|-----------:|----------:|-----------:|-------------:|-------------:|----:|
@@ -43,6 +44,7 @@ no human, 60 minutes per attempt), 3 attempts per tier:
 | flash-large | 100% | 3/3 | 20.5 | 38k | 1.0 |
 | qwen4-35b | 33% | 1/3 | 10.5 | 45k | 2.0 |
 | large | 59% | 1/3 | 32.6 | 94k | 15.5 |
+| qwen4-35b-low | 100% | 3/3 | 9.4 | 39k | 4.0 |
 
 Notes on those runs:
 
@@ -52,6 +54,9 @@ Notes on those runs:
 - One large failure was Qwen Code's 15-minute cap on a single response, since
   disabled (`QWEN_STREAM_MAX_LIFETIME_MS=0`); the other misread a rule.
 - In chat mode (no tools, 64k tokens), only flash-large ever finished: 1/3.
+- qwen4-35b-low (Qwen4 with `reasoning_effort` low) ran on 2026-12-15, after
+  the response cap was lifted. It took 7–12 minutes per attempt, against
+  flash-large's 16–28.
 
 Desktop measurements (2026-12-15)
 ---------------------------------
@@ -69,6 +74,9 @@ Strata, short chat prompts, measured by hand:
 Dropped
 -------
 
+- **`qwen4-35b`** (Qwen4-35B-A3B at its default high reasoning effort): the
+  same model and files as `qwen4-35b-low`, which solved the exam every time in
+  about half the time, where high effort solved it once in three.
 - **`flash-medium`** (Qwen3.8-Flash-Next at 64k context): the same model and
   files as `flash-large` with half the context, which is too small, and the
   machine has the memory for 128k.
