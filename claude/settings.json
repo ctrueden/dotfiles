@@ -1,5 +1,7 @@
 {
-  "includeCoAuthoredBy": true,
+  "attribution": {
+    "commit": ""
+  },
   "hooks": {
     "SessionStart": [
       {
