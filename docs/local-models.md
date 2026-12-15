@@ -15,12 +15,13 @@ Machines
 | Machine | Hardware | smart | fast |
 |---------|----------|-------|------|
 | MacBook (odo) | M4 Max, 128 GB unified memory | `flash-large` | `qwen4-35b-low` |
-| Desktop | NVIDIA RTX 3070, 8 GB VRAM | `strata`: Qwen3.8-Flash-Next-Coder IQ1_M | `strata`: Qwen4-35B-A3B UD-Q4_K_XL |
+| Desktop | NVIDIA RTX 3070, 8 GB VRAM | `external` (Strata): Qwen3.8-Flash-Next-Coder IQ1_M | `external` (Strata): Qwen4-35B-A3B UD-Q4_K_XL |
 
 Context must be 128k: 64k proved too small for real agentic work.
 
-The `strata` tier uses whichever model a running Strata server has loaded, so
-on the desktop the role is picked by loading that model in Strata. Its smart
+The `external` tier uses whichever model a separately run server has loaded
+(here Strata, at `server_url`), so on the desktop the role is picked by
+loading that model in Strata. Its smart
 model is a far smaller quant (IQ1_M, about 1.75 bits per weight) than the
 MacBook's UD-Q3_K_XL, so the two smart roles are not equivalent.
 

@@ -24,9 +24,14 @@ Options:
                  large         Local fit (up to 128k context)
                  medium        Local fit (up to 64k context)
                  small         Local fit (32k context; short answers)
-                 strata        Whatever model a running Strata server has loaded
-                               (strata_url in the config; default port 8080)
-               Aliases: flash, flash-128k -> flash-large; balanced -> medium
+                 external      A model on an OpenAI-compatible server run
+                               separately, such as Strata. qcode launches
+                               nothing; it uses server_url from the config
+                               (default http://127.0.0.1:8080/v1), and the
+                               server's loaded model and context unless
+                               server_model or server_context say otherwise.
+               Aliases: flash, flash-128k -> flash-large; balanced -> medium;
+                        strata -> external
                Tiers tried and dropped are listed in docs/local-models.md.
   -y, --yes    Do not ask before fitting missing models.
   --force      Allow another local Qwen session to use the same server.
@@ -89,11 +94,12 @@ done
 case "$tier" in
   balanced) tier=medium ;;
   flash|flash-128k) tier=flash-large ;;
+  strata) tier=external ;;
 esac
 
 valid_tier() {
   case "$1" in
-    large|medium|small|flash-large|qwen4-35b-low|strata) return 0 ;;
+    large|medium|small|flash-large|qwen4-35b-low|external) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -171,7 +177,9 @@ medium_budget=$medium_budget
 reserve=$reserve
 smart_tier=$smart_tier
 fast_tier=$fast_tier
-strata_url=$strata_url
+server_url=$server_url
+server_model=$server_model
+server_context=$server_context
 EOF
   mv "$config.tmp" "$config"
 }
@@ -197,11 +205,11 @@ hardware_defaults() {
       : "${reserve:=12GiB}"
       ;;
     nvidia)
-      # Note: Strata (run separately) fits far larger MoE models than an
-      # NVIDIA card holds, by streaming experts from system RAM; switch models
-      # in Strata itself. The fitted tiers remain for machines without it.
-      : "${smart_tier:=strata}"
-      : "${fast_tier:=strata}"
+      # Note: a separately run server such as Strata fits far larger MoE models
+      # than an NVIDIA card holds, by streaming experts from system RAM; switch
+      # models in that server. The fitted tiers remain for machines without one.
+      : "${smart_tier:=external}"
+      : "${fast_tier:=external}"
       if [ "$memory_gib" -le 15 ]; then
         : "${large_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
         : "${medium_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
@@ -229,7 +237,9 @@ hardware_defaults() {
   : "${medium_budget:=}"
   : "${smart_tier:=large}"
   : "${fast_tier:=small}"
-  : "${strata_url:=http://127.0.0.1:8080/v1}"
+  : "${server_url:=${strata_url:-http://127.0.0.1:8080/v1}}"
+  : "${server_model:=}"
+  : "${server_context:=}"
 }
 
 test -f "$config" || configure_hardware
@@ -246,6 +256,7 @@ case "$tier" in
   smart) tier=$smart_tier ;;
   fast) tier=$fast_tier ;;
 esac
+test "$tier" != strata || tier=external
 valid_tier "$tier" || fail "unknown tier in $config: $tier"
 
 # Note: tiers with a download manifest skip shoehorn and fetch pinned files.
@@ -683,17 +694,25 @@ cleanup_cache() {
   fi
 }
 
-# Prints the loaded model's id and context length, one per line, from a
-# running Strata server.
-strata_model() {
-  models=$(curl -fs --connect-timeout 2 --max-time 10 "$strata_url/models") || return 1
-  printf '%s' "$models" | node -e '
+# Prints the external server's model id and context length, one per line:
+# server_model, or else the first model the server reports as loaded (every
+# listed model, for servers that report no status); and server_context, or
+# else the context the server reports, if any.
+external_model() {
+  models=$(curl -fs --connect-timeout 2 --max-time 10 "$server_url/models") || return 1
+  external_info=$(printf '%s' "$models" | node -e '
 const list = JSON.parse(require("fs").readFileSync(0, "utf8")).data ?? [];
-const model = list.find(m => (m.status?.value ?? "loaded") === "loaded");
+const wanted = process.argv[1];
+const model = wanted
+  ? list.find(m => m.id === wanted)
+  : list.find(m => (m.status?.value ?? "loaded") === "loaded");
 if (!model) process.exit(1);
 console.log(model.id);
-console.log(model.context_length ?? model.max_model_len ?? model.meta?.n_ctx ?? 131072);
-'
+console.log(model.context_length ?? model.max_model_len ?? model.meta?.n_ctx ?? "");
+' "$server_model") || return 1
+  printf '%s\n' "$external_info" | sed -n 1p
+  external_context=$(printf '%s\n' "$external_info" | sed -n 2p)
+  printf '%s\n' "${server_context:-$external_context}"
 }
 
 show_status() {
@@ -701,13 +720,19 @@ show_status() {
     "$backend" "$memory_gib" "$reserve"
   printf 'Roles: smart -> %s, fast -> %s\n' "$smart_tier" "$fast_tier"
   case " $smart_tier $fast_tier " in
-    *" strata "*)
-      if strata_info=$(strata_model); then
-        printf 'Strata: %s serves %s (%sk context)\n' "$strata_url" \
-          "$(printf '%s\n' "$strata_info" | sed -n 1p)" \
-          "$(($(printf '%s\n' "$strata_info" | sed -n 2p) / 1024))"
+    *" external "*|*" strata "*)
+      if external_info=$(external_model); then
+        external_context=$(printf '%s\n' "$external_info" | sed -n 2p)
+        if [ -n "$external_context" ]; then
+          external_context="$((external_context / 1024))k"
+        else
+          external_context=unknown
+        fi
+        printf 'external:       %s serves %s (%s context)\n' "$server_url" \
+          "$(printf '%s\n' "$external_info" | sed -n 1p)" "$external_context"
       else
-        printf 'Strata: no model loaded at %s\n' "$strata_url"
+        printf 'external:       no %s at %s\n' \
+          "${server_model:-loaded model}" "$server_url"
       fi ;;
   esac
   for requested_tier in flash-large qwen4-35b-low large medium small; do
@@ -751,20 +776,27 @@ if [ -n "$cleanup" ]; then
   exit
 fi
 
-# Note: Strata runs its own server, so qcode only points Qwen Code at it, using
-# the server's own model id, which Strata may route requests by.
-if [ "$tier" = strata ]; then
-  test -z "$print_server_args" || fail "the strata tier uses Strata's own server"
+# Note: the external server is run separately, so qcode only points Qwen Code
+# at it, using the server's own model id, by which servers that host several
+# models (Strata, llama-swap) route requests.
+if [ "$tier" = external ]; then
+  test -z "$print_server_args" || fail "the external tier uses a separately run server"
   test -z "$setup" || exit 0
-  strata_info=$(strata_model) ||
-    fail "no model loaded at $strata_url; start Strata first, or set strata_url in $config"
-  model_id=$(printf '%s\n' "$strata_info" | sed -n 1p)
-  configure_qwen "$(printf '%s\n' "$strata_info" | sed -n 2p)" "$strata_url" \
-    "$model_id" "Strata $model_id"
-  printf 'qcode: using %s from Strata at %s\n' "$model_id" "$strata_url" >&2
+  external_info=$(external_model) ||
+    fail "no ${server_model:-loaded model} at $server_url; start the server, or set server_url or server_model in $config"
+  model_id=$(printf '%s\n' "$external_info" | sed -n 1p)
+  model_context=$(printf '%s\n' "$external_info" | sed -n 2p)
+  if [ -z "$model_context" ]; then
+    model_context=131072
+    printf 'qcode: %s reports no context length; assuming 128k (set server_context in %s)\n' \
+      "$server_url" "$config" >&2
+  fi
+  configure_qwen "$model_context" "$server_url" "$model_id" "External $model_id"
+  printf 'qcode: using %s at %s (%sk context)\n' \
+    "$model_id" "$server_url" "$((model_context / 1024))" >&2
   DOTFILES_LOCAL_LLM_KEY=local \
   OPENAI_API_KEY=local \
-  OPENAI_BASE_URL="$strata_url" \
+  OPENAI_BASE_URL="$server_url" \
   OPENAI_MODEL="$model_id" \
   QWEN_MODEL="$model_id" \
   QWEN_STREAM_MAX_LIFETIME_MS=0 \
