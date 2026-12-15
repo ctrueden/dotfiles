@@ -18,6 +18,7 @@ Options:
                  flash-large   Qwen3.8-Flash-Next 125B MoE (128k context)
                  flash-medium  Qwen3.8-Flash-Next 125B MoE (64k context)
                  qwen4-35b     Qwen4-35B-A3B MoE, UD-Q4_K_XL (128k context)
+                 qwen4-35b-low Qwen4-35B-A3B with low reasoning effort (128k context)
                  large         Local fit (up to 128k context; default)
                  medium        Local fit (up to 64k context)
                  small         Local fit (32k context; short answers)
@@ -89,7 +90,7 @@ case "$tier" in
 esac
 
 case "$tier" in
-  large|medium|small|flash-large|flash-medium|qwen4-35b) ;;
+  large|medium|small|flash-large|flash-medium|qwen4-35b|qwen4-35b-low) ;;
   *) fail "unknown tier: $tier" ;;
 esac
 
@@ -221,7 +222,7 @@ hardware_defaults
 
 # Note: tiers with a download manifest skip shoehorn and fetch pinned files.
 is_download_tier() {
-  case "$1" in flash-large|flash-medium|qwen4-35b) return 0 ;; *) return 1 ;; esac
+  case "$1" in flash-large|flash-medium|qwen4-35b|qwen4-35b-low) return 0 ;; *) return 1 ;; esac
 }
 
 tier_repo() {
@@ -230,14 +231,14 @@ tier_repo() {
     medium) printf '%s\n' "$medium_repo" ;;
     small) printf '%s\n' "$small_repo" ;;
     flash-large|flash-medium) printf '%s\n' "unsloth/Qwen3.8-Flash-Next-GGUF" ;;
-    qwen4-35b) printf '%s\n' "unsloth/Qwen4-35B-A3B-GGUF" ;;
+    qwen4-35b|qwen4-35b-low) printf '%s\n' "unsloth/Qwen4-35B-A3B-GGUF" ;;
   esac
 }
 
 tier_label() {
   case "$1" in
     flash-large|flash-medium) printf '%s\n' "Qwen3.8-Flash-Next" ;;
-    qwen4-35b) printf '%s\n' "Qwen4-35B-A3B" ;;
+    qwen4-35b|qwen4-35b-low) printf '%s\n' "Qwen4-35B-A3B" ;;
     *) printf '%s\n' "Qwen3.8" ;;
   esac
 }
@@ -248,7 +249,7 @@ tier_budget() {
 
 tier_context() {
   case "$1" in
-    flash-large|qwen4-35b) printf '%s\n' 131072 ;;
+    flash-large|qwen4-35b|qwen4-35b-low) printf '%s\n' 131072 ;;
     flash-medium) printf '%s\n' 65536 ;;
     large) printf '%s\n' "$large_context" ;;
     medium) printf '%s\n' "$medium_context" ;;
@@ -258,7 +259,7 @@ tier_context() {
 
 tier_kv() {
   case "$1" in
-    flash-large|flash-medium|qwen4-35b) printf '%s\n' q8_0 ;;
+    flash-large|flash-medium|qwen4-35b|qwen4-35b-low) printf '%s\n' q8_0 ;;
     *) printf '%s\n' "$kv" ;;
   esac
 }
@@ -268,14 +269,14 @@ tier_kv() {
 download_commit() {
   case "$1" in
     flash-large|flash-medium) printf '%s\n' 766911a6b7369840a91dbcd95f9f997acaab6cd6 ;;
-    qwen4-35b) printf '%s\n' 3260a77d6f04ad2a5b227b1915b6a1d148140fad ;;
+    qwen4-35b|qwen4-35b-low) printf '%s\n' 3260a77d6f04ad2a5b227b1915b6a1d148140fad ;;
   esac
 }
 
 download_dir() {
   case "$1" in
     flash-large|flash-medium) printf '%s\n' "$models/qwen38-flash-next" ;;
-    qwen4-35b) printf '%s\n' "$models/qwen4-35b-a3b" ;;
+    qwen4-35b|qwen4-35b-low) printf '%s\n' "$models/qwen4-35b-a3b" ;;
   esac
 }
 
@@ -286,7 +287,7 @@ download_url() {
 download_description() {
   case "$1" in
     flash-large|flash-medium) printf '%s\n' "Qwen3.8-Flash-Next (UD-Q3_K_XL, ~90GB)" ;;
-    qwen4-35b) printf '%s\n' "Qwen4-35B-A3B (UD-Q4_K_XL, ~36GB)" ;;
+    qwen4-35b|qwen4-35b-low) printf '%s\n' "Qwen4-35B-A3B (UD-Q4_K_XL, ~36GB)" ;;
   esac
 }
 
@@ -304,7 +305,7 @@ UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00003-of-00003.gguf 39992153376 21d4f90
 EOF
       # MTP: add MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf 2786568256 5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6
       ;;
-    qwen4-35b)
+    qwen4-35b|qwen4-35b-low)
       # Note: the last shard is the 20B n-gram (engram) table, which llama-server
       # reads from disk on demand; the MTP head is inside the first shard.
       cat <<'EOF'
@@ -319,7 +320,7 @@ tier_model() {
   case "$1" in
     flash-large|flash-medium)
       printf '%s/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf\n' "$(download_dir "$1")" ;;
-    qwen4-35b)
+    qwen4-35b|qwen4-35b-low)
       printf '%s/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n' "$(download_dir "$1")" ;;
     *)
       model_context=$(tier_context "$1")
@@ -460,7 +461,7 @@ server_args() { # tier
     flash-large|flash-medium)
       printf '%s\n' --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
         --chat-template-kwargs '{"reasoning_effort":"medium"}' ;;
-    qwen4-35b)
+    qwen4-35b|qwen4-35b-low)
       # Note: the lazy mmap keeps the n-gram table on disk, reading its rows on
       # demand. The MTP head is in the model file, so no -md is needed; Unsloth
       # measured 2 drafted tokens as faster than 3 or 4.
@@ -468,6 +469,8 @@ server_args() { # tier
         --spec-type draft-mtp --spec-draft-n-max 2 \
         --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 ;;
   esac
+  test "$1" != qwen4-35b-low ||
+    printf '%s\n' --chat-template-kwargs '{"reasoning_effort":"low"}'
   printf '%s\n' --alias "dotfiles-local-llama-$1"
 }
 
@@ -655,22 +658,22 @@ cleanup_cache() {
 show_status() {
   printf 'Backend: %s, model memory: %s GiB, reserve: %s\n' \
     "$backend" "$memory_gib" "$reserve"
-  for requested_tier in flash-large flash-medium qwen4-35b large medium small; do
+  for requested_tier in flash-large flash-medium qwen4-35b qwen4-35b-low large medium small; do
     model=$(tier_model "$requested_tier")
     model_context=$(tier_context "$requested_tier")
     if is_download_tier "$requested_tier"; then
       if downloads_installed "$requested_tier"; then
-        printf '%-13s %3sk %s\n' "$requested_tier:" \
+        printf '%-15s %3sk %s\n' "$requested_tier:" \
           "$((model_context / 1024))" "$model"
       else
-        printf '%-13s %3sk not downloaded\n' "$requested_tier:" \
+        printf '%-15s %3sk not downloaded\n' "$requested_tier:" \
           "$((model_context / 1024))"
       fi
     elif test -f "$model"; then
-      printf '%-13s %3sk %s\n' "$requested_tier:" \
+      printf '%-15s %3sk %s\n' "$requested_tier:" \
         "$((model_context / 1024))" "$model"
     else
-      printf '%-13s %3sk not fitted\n' "$requested_tier:" \
+      printf '%-15s %3sk not fitted\n' "$requested_tier:" \
         "$((model_context / 1024))"
     fi
   done

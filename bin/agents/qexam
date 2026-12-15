@@ -405,6 +405,8 @@ def main():
     parser.add_argument("--battery", type=int, nargs=2, default=[30, 80], metavar=("LOW", "HIGH"),
                         help="before each answer, if the battery is under LOW percent, "
                              "wait until it recharges to HIGH (default: 30 80; 0 0 disables)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="log the server's raw model output too (large logs)")
     parser.add_argument("--report", nargs="+", metavar="JSON",
                         help="summarize saved results instead of examining")
     args = parser.parse_args()
@@ -430,8 +432,9 @@ def main():
     }
     for tier in args.tiers:
         log(f"== {tier}: starting llama-server on port {args.port}")
+        extra_args = ["--metrics", *(["--verbose"] if args.verbose else [])]
         with qbench.Server(tier, args.port, out_dir / f"llama-server-{tier}.log",
-                           extra_args=["--metrics"]) as server:
+                           extra_args=extra_args) as server:
             entry = {"tier": tier, "server_args": server.args, "runs": []}
             data["tiers"].append(entry)
             context = int(qbench.arg_value(server.args, "-c") or 0)
