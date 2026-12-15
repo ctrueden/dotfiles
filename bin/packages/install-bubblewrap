@@ -1,0 +1,49 @@
+#!/bin/sh
+
+# Installs bubblewrap (bwrap), useful for sandboxing agents, and lets it
+# create user namespaces. Ubuntu 24.04 and later deny those to unprivileged
+# programs lacking an AppArmor profile that allows them, and may ship none for
+# bwrap, which then fails with "setting up uid map: Permission denied".
+#
+# Note: With this profile, any local program can create user namespaces by way
+# of bwrap. That is still narrower than lifting the restriction system-wide.
+#
+# Platforms: linux
+#
+# With --check, reports via exit code whether bubblewrap is installed, with an
+# AppArmor profile if this system needs one.
+
+set -eu
+
+. "${DOTFILES:?}/lib/apt-repo.sh"
+
+profile=/etc/apparmor.d/bwrap
+restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+
+# Succeeds if bwrap needs no AppArmor profile, or some profile names it already.
+profile_ready() {
+  test "$(cat "$restriction" 2>/dev/null)" = 1 || return 0
+  grep -qs '^profile .*/usr/bin/bwrap' /etc/apparmor.d/*
+}
+
+if [ "${1:-}" = --check ]; then
+  command -v bwrap >/dev/null && profile_ready
+  exit
+fi
+
+if ! command -v bwrap >/dev/null; then
+  apt_repo_require
+  $SUDO apt-get install -y bubblewrap
+fi
+
+if ! profile_ready; then
+  apt_repo_file "$profile" "abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}"
+  $SUDO apparmor_parser -r "$profile"
+fi
