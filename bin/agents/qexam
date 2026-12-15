@@ -276,6 +276,9 @@ def sit_agentic(port, problem, args, run_dir, tier, context):
         "DOTFILES_LOCAL_LLM_KEY": "local", "OPENAI_API_KEY": "local",
         "OPENAI_BASE_URL": f"http://127.0.0.1:{port}/v1",
         "OPENAI_MODEL": settings["model"]["name"],
+        # Note: Qwen Code aborts any single response that streams for over
+        # 15 minutes, which a slow tier can need; the exam has its own limit.
+        "QWEN_STREAM_MAX_LIFETIME_MS": "0",
     }
     before = server_metrics(port)
     started = time.monotonic()

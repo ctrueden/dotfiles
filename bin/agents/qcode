@@ -748,11 +748,14 @@ configure_qwen "$(tier_context "$tier")"
 # Note: the small tier is for short answers; cap output so runaway text is cut off early.
 test "$tier" != small || export QWEN_CODE_MAX_OUTPUT_TOKENS=1024
 
+# Note: Qwen Code aborts any single response that streams for over 15 minutes,
+# which a slow tier can need when it thinks at length; disable that cap.
 DOTFILES_LOCAL_LLM_KEY=local \
 OPENAI_API_KEY=local \
 OPENAI_BASE_URL="http://127.0.0.1:$port/v1" \
 OPENAI_MODEL="dotfiles-local-llama-$tier" \
 QWEN_MODEL="dotfiles-local-llama-$tier" \
+QWEN_STREAM_MAX_LIFETIME_MS=0 \
 "$qwen_bin" --model "dotfiles-local-llama-$tier" "$@"
 qwen_status=$?
 
