@@ -225,7 +225,7 @@ commands.bash defines `ll`, which the rest builds on.
 - **keyboard.zsh** - Custom key bindings
 - **kotlin.sh** - Kotlin environment setup
 - **mamba.sh** - Mamba/conda environment management
-- **nodejs.sh** - Node.js environment
+- **nvm.sh** - Warn if the rc stub sets NVM_DIR (nvm installer leftovers)
 - **open.bash** - Cross-platform file opening
 - **pipeless.zsh** - Pipe-free command chaining
 - **ruby.sh** - Ruby environment
