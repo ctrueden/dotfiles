@@ -3,10 +3,11 @@
 """
 Measures the quality of qcode's local model tiers with one-shot exams.
 
-For each tier, launches llama-server exactly as qcode would (via qbench) and
-poses a problem from lib/qexam/<problem>/problem.md, with no one to answer
+For each tier, launches llama-server exactly as qcode would (via qbench), or
+for the external tier uses whatever model a separately run OpenAI-compatible
+server (such as Strata) has loaded, and poses a problem from lib/qexam/<problem>/problem.md, with no one to answer
 questions. In the default agentic mode, Qwen Code works headless in an empty,
-sandboxed folder, where it can write and run code until it is satisfied; in
+sandboxed folder (sandbox-exec on macOS, bubblewrap on Linux), where it can write and run code until it is satisfied; in
 chat mode, one request must answer with the code. Either way, the solution is
 graded with that problem's grade.py against a hidden answer key. Records the
 score, wall-clock and token cost, and simple code metrics: source lines, ruff
@@ -15,6 +16,7 @@ findings and cyclomatic complexity.
 
 import argparse
 import ast
+import contextlib
 import io
 import json
 import os
@@ -209,8 +211,38 @@ def sandbox_profile(run_dir):
     return "\n".join(rules) + "\n"
 
 
-def qwen_settings(tier, port, context, max_output):
-    model_id = f"dotfiles-local-llama-{tier}"
+def bwrap_args(run_dir, keep):
+    """bubblewrap arguments with the same aims as sandbox_profile: the home
+    folder and other mounts hidden (but for the run folder and the `keep`
+    folders, such as Qwen Code's install), and writes only in the run folder.
+
+    Note: the network stays shared, since a separate network namespace would
+    cut off the local model server too.
+    """
+    home = os.path.realpath(Path.home())
+    run = os.path.realpath(run_dir)
+    args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--tmpfs", home]
+    args += [arg for hidden in ("/mnt", "/media", "/run/media", "/srv")
+             if os.path.isdir(hidden) for arg in ("--tmpfs", hidden)]
+    for path in sorted(set(keep)):
+        if path.startswith(home + os.sep):
+            args += ["--ro-bind", path, path]
+    return [*args, "--bind", run, run, "--chdir", str(Path(run) / "work"), "--"]
+
+
+def find_qwen():
+    """Qwen Code, preferring the self-updating install that qcode prefers."""
+    candidate = Path.home() / ".local" / "opt" / "qwen-code" / "bin" / "qwen"
+    return str(candidate) if os.access(candidate, os.X_OK) else shutil.which("qwen")
+
+
+def install_dir(executable):
+    """The install prefix of an executable: the folder above its bin folder."""
+    return str(Path(os.path.realpath(executable)).parent.parent)
+
+
+def qwen_settings(name, base_url, model_id, context, max_output):
     return {
         "security": {"auth": {"selectedType": "openai"}},
         "model": {"name": model_id},
@@ -222,8 +254,8 @@ def qwen_settings(tier, port, context, max_output):
         # the exam measures the models as qcode actually runs them.
         "modelProviders": {"openai": [{
             "id": model_id,
-            "name": f"qexam {tier}",
-            "baseUrl": f"http://127.0.0.1:{port}/v1",
+            "name": f"qexam {name}",
+            "baseUrl": base_url,
             "envKey": "DOTFILES_LOCAL_LLM_KEY",
             "generationConfig": {
                 "contextWindowSize": context,
@@ -235,11 +267,30 @@ def qwen_settings(tier, port, context, max_output):
     }
 
 
+def chat_usage(home):
+    """Turns and tokens from Qwen Code's chat log, for a session cut off before
+    it wrote its usage record; a turn still in progress is not counted."""
+    turns = []
+    for log_file in (home / ".qwen" / "projects").glob("*/chats/*.jsonl"):
+        for line in log_file.read_text().splitlines():
+            entry = json.loads(line) if line.strip() else {}
+            if entry.get("type") == "assistant" and entry.get("usageMetadata"):
+                turns.append(entry["usageMetadata"])
+    if not turns:
+        return {}
+    return {
+        "requests": len(turns),
+        "thinking_tokens": sum(t.get("thoughtsTokenCount", 0) for t in turns),
+        "context_tokens": sum(t.get("promptTokenCount", 0) for t in turns),
+        "output_tokens": sum(t.get("candidatesTokenCount", 0) for t in turns),
+    }
+
+
 def qwen_usage(home):
     """Turns, tool calls and thinking tokens from Qwen Code's usage record."""
     record = home / ".qwen" / "usage_record.jsonl"
     if not record.exists():
-        return {}
+        return chat_usage(home)
     last = [line for line in record.read_text().splitlines() if line.strip()][-1]
     usage = json.loads(last)
     models = usage.get("models", {}).values()
@@ -248,44 +299,56 @@ def qwen_usage(home):
         "requests": sum(m.get("requests", 0) for m in models),
         "thinking_tokens": sum(m.get("thoughtsTokens", 0) for m in models),
         "context_tokens": sum(m.get("inputTokens", 0) for m in models),
+        "output_tokens": sum(m.get("outputTokens", 0) for m in models),
         "tool_calls": tools.get("totalCalls"),
         "tool_failures": tools.get("totalFail"),
         "tools_by_name": {name: t.get("count") for name, t in tools.get("byName", {}).items()},
     }
 
 
-def sit_agentic(port, problem, args, run_dir, tier, context):
+def sit_agentic(target, problem, args, run_dir):
     """Qwen Code, headless and auto-approving, in an empty sandboxed folder."""
-    qwen = shutil.which("qwen")
+    qwen = find_qwen()
     if not qwen:
         fail("Qwen Code is not installed; run 'pack install --with ai' first")
-    if not shutil.which("sandbox-exec"):
-        fail("agentic exams need macOS sandbox-exec to hide the answers")
+    node = shutil.which("node")
+    tools = [path for path in (qwen, node) if path]
     home, work, tmp = run_dir / "home", run_dir / "work", run_dir / "tmp"
     for d in (home / ".qwen", work, tmp):
         d.mkdir(parents=True, exist_ok=True)
-    settings = qwen_settings(tier, port, context, args.max_output)
+    if shutil.which("sandbox-exec"):
+        profile = run_dir / "sandbox.sb"
+        profile.write_text(sandbox_profile(run_dir))
+        sandbox = ["sandbox-exec", "-f", str(profile)]
+    elif shutil.which("bwrap"):
+        sandbox = bwrap_args(run_dir, [install_dir(path) for path in tools])
+    else:
+        fail("agentic exams need a sandbox to hide the answers: "
+             "sandbox-exec (macOS) or bubblewrap (bwrap, Linux)")
+    settings = qwen_settings(target["name"], target["base_url"], target["model_id"],
+                             target["context"], args.max_output)
     (home / ".qwen" / "settings.json").write_text(json.dumps(settings, indent=2))
-    profile = run_dir / "sandbox.sb"
-    profile.write_text(sandbox_profile(run_dir))
     statement = (exams_dir / problem / "problem.md").read_text() + AGENT_SUFFIX
+    path = [str(Path(os.path.realpath(t)).parent) for t in tools]
+    path += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     env = {
         "HOME": str(home), "TMPDIR": str(tmp), "USER": os.environ.get("USER", ""),
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": ":".join(dict.fromkeys(path)),
         "LANG": "en_US.UTF-8", "TERM": "dumb",
         "DOTFILES_LOCAL_LLM_KEY": "local", "OPENAI_API_KEY": "local",
-        "OPENAI_BASE_URL": f"http://127.0.0.1:{port}/v1",
-        "OPENAI_MODEL": settings["model"]["name"],
+        "OPENAI_BASE_URL": target["base_url"],
+        "OPENAI_MODEL": target["model_id"],
         # Note: Qwen Code aborts any single response that streams for over
         # 15 minutes, which a slow tier can need; the exam has its own limit.
         "QWEN_STREAM_MAX_LIFETIME_MS": "0",
     }
-    before = server_metrics(port)
+    port = target["metrics_port"]
+    before = server_metrics(port) if port else {}
     started = time.monotonic()
     with open(run_dir / "transcript.txt", "w") as transcript:
         process = subprocess.Popen(
-            ["sandbox-exec", "-f", str(profile), qwen, "--approval-mode", "yolo",
-             "--model", settings["model"]["name"], statement],
+            [*sandbox, qwen, "--approval-mode", "yolo",
+             "--model", target["model_id"], statement],
             cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=transcript,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -300,7 +363,7 @@ def sit_agentic(port, problem, args, run_dir, tier, context):
                 process.wait()
             status = "time limit"
     wall = time.monotonic() - started
-    after = server_metrics(port)
+    after = server_metrics(port) if port else {}
 
     def delta(name):
         return int(after.get(name, 0) - before.get(name, 0))
@@ -308,16 +371,38 @@ def sit_agentic(port, problem, args, run_dir, tier, context):
     solution = work / "solution.py"
     if not solution.exists():
         solution.write_text("")
+    usage = qwen_usage(home)
+    # Note: without llama-server's counters (an external server), the token
+    # counts come from Qwen Code's own usage record instead.
     result = {
         "wall_s": round(wall, 1),
         "finish": status,
-        "total_tokens": delta("tokens_predicted_total"),
-        "prompt_tokens": delta("prompt_tokens_total"),
+        "total_tokens": delta("tokens_predicted_total") if port else usage.get("output_tokens"),
+        "prompt_tokens": delta("prompt_tokens_total") if port else usage.get("context_tokens"),
     }
-    result.update(qwen_usage(home))
+    result.update(usage)
     result["grade"] = grade_solution(problem, solution, run_dir)
     result["code"] = code_metrics(solution)
     return result
+
+
+def external_model(base_url):
+    """The id and context length of the model an external server has loaded."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/models", timeout=10) as response:
+            listing = json.loads(response.read())
+    except OSError as e:
+        fail(f"no server at {base_url} ({e}); start it, or pass --server-url")
+    models = [m for m in listing.get("data", [])
+              if m.get("status", {}).get("value", "loaded") == "loaded"]
+    if not models:
+        fail(f"no model loaded at {base_url}")
+    model = models[0]
+    context = (model.get("context_length") or model.get("max_model_len")
+               or model.get("meta", {}).get("n_ctx"))
+    if not context:
+        log(f"   {base_url} reports no context length; assuming 128k")
+    return model["id"], int(context or 131072)
 
 
 def battery_percent():
@@ -388,7 +473,8 @@ def main():
     problems = sorted(p.name for p in exams_dir.iterdir() if (p / "problem.md").exists())
     parser = argparse.ArgumentParser(description="Measure the quality of qcode's local model tiers.")
     parser.add_argument("tiers", nargs="*", default=["flash-large", "qwen4-35b-low"],
-                        help="qcode tiers to examine (default: flash-large qwen4-35b-low)")
+                        help="qcode tiers to examine, or external for the model a running "
+                             "server has loaded (default: flash-large qwen4-35b-low)")
     parser.add_argument("--problem", default="clever-roman", choices=problems,
                         help="the exam (default: %(default)s)")
     parser.add_argument("--runs", type=int, default=3, help="answers per tier (default: 3)")
@@ -402,6 +488,8 @@ def main():
                         help="agentic mode: Qwen Code's maxOutputTokens, as qcode sets it "
                              "(default: 4096; in testing it did not cap thinking)")
     parser.add_argument("--port", type=int, default=8091, help="server port (default: 8091)")
+    parser.add_argument("--server-url", default="http://127.0.0.1:8080/v1",
+                        help="the external tier's server (default: %(default)s)")
     parser.add_argument("--battery", type=int, nargs=2, default=[30, 80], metavar=("LOW", "HIGH"),
                         help="before each answer, if the battery is under LOW percent, "
                              "wait until it recharges to HIGH (default: 30 80; 0 0 disables)")
@@ -431,18 +519,34 @@ def main():
         "tiers": [],
     }
     for tier in args.tiers:
-        log(f"== {tier}: starting llama-server on port {args.port}")
-        extra_args = ["--metrics", *(["--verbose"] if args.verbose else [])]
-        with qbench.Server(tier, args.port, out_dir / f"llama-server-{tier}.log",
-                           extra_args=extra_args) as server:
-            entry = {"tier": tier, "server_args": server.args, "runs": []}
+        if tier == "external":
+            if args.mode != "agentic":
+                fail("the external tier supports only agentic mode")
+            model_id, context = external_model(args.server_url)
+            name = f"external-{re.sub(r'[^A-Za-z0-9._-]+', '-', model_id)}"
+            log(f"== {name}: {model_id} at {args.server_url}, {context // 1024}k context")
+            server = contextlib.nullcontext()
+            entry = {"tier": name, "server_url": args.server_url, "model": model_id}
+            target = {"name": name, "base_url": args.server_url, "model_id": model_id,
+                      "context": context, "metrics_port": None}
+        else:
+            log(f"== {tier}: starting llama-server on port {args.port}")
+            extra_args = ["--metrics", *(["--verbose"] if args.verbose else [])]
+            server = qbench.Server(tier, args.port, out_dir / f"llama-server-{tier}.log",
+                                   extra_args=extra_args)
+            entry = {"tier": tier, "server_args": server.args}
+            target = {"name": tier, "base_url": f"http://127.0.0.1:{args.port}/v1",
+                      "model_id": f"dotfiles-local-llama-{tier}",
+                      "context": int(qbench.arg_value(server.args, "-c") or 0),
+                      "metrics_port": args.port}
+        with server:
+            entry["runs"] = []
             data["tiers"].append(entry)
-            context = int(qbench.arg_value(server.args, "-c") or 0)
             for run in range(args.runs):
                 wait_for_battery(*args.battery)
-                run_dir = out_dir / tier / f"run{run + 1}"
+                run_dir = out_dir / entry["tier"] / f"run{run + 1}"
                 if args.mode == "agentic":
-                    result = sit_agentic(args.port, args.problem, args, run_dir, tier, context)
+                    result = sit_agentic(target, args.problem, args, run_dir)
                 else:
                     result = sit_chat(args.port, args.problem, args, run_dir)
                 entry["runs"].append(result)
