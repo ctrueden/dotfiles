@@ -243,7 +243,7 @@ def install_dir(executable):
     return str(Path(os.path.realpath(executable)).parent.parent)
 
 
-def qwen_settings(name, base_url, model_id, context, max_output):
+def qwen_settings(name, base_url, model_id, context, max_output, effort=None):
     return {
         "security": {"auth": {"selectedType": "openai"}},
         "model": {"name": model_id},
@@ -263,6 +263,7 @@ def qwen_settings(name, base_url, model_id, context, max_output):
                 "maxOutputTokens": max_output,
                 "timeout": 300000,
                 "streamIdleTimeoutMs": 600000,
+                **({"extra_body": {"reasoning_effort": effort}} if effort else {}),
             },
         }]},
     }
@@ -359,7 +360,7 @@ def sit_agentic(target, problem, args, run_dir):
     command, env = sandboxed_qwen(run_dir)
     home, work = run_dir / "home", run_dir / "work"
     settings = qwen_settings(target["name"], target["base_url"], target["model_id"],
-                             target["context"], args.max_output)
+                             target["context"], args.max_output, args.effort)
     (home / ".qwen" / "settings.json").write_text(json.dumps(settings, indent=2))
     statement = (exams_dir / problem / "problem.md").read_text() + AGENT_SUFFIX
     env |= {
@@ -523,6 +524,9 @@ def main():
     parser.add_argument("--port", type=int, default=8091, help="server port (default: 8091)")
     parser.add_argument("--server-url", default="http://127.0.0.1:8080/v1",
                         help="the external tier's server (default: %(default)s)")
+    parser.add_argument("--effort", choices=["low", "medium", "high"],
+                        help="the external tier's reasoning effort, sent with each request "
+                             "(default: whatever its server defaults to)")
     parser.add_argument("--battery", type=int, nargs=2, default=[30, 80], metavar=("LOW", "HIGH"),
                         help="before each answer, if the battery is under LOW percent, "
                              "wait until it recharges to HIGH (default: 30 80; 0 0 disables)")
@@ -535,6 +539,10 @@ def main():
     if args.report:
         report(args.report)
         return
+
+    if args.effort and set(args.tiers) != {"external"}:
+        parser.error("--effort applies only to the external tier; "
+                     "qcode sets the effort of the others")
 
     if args.mode == "agentic":
         check_sandbox()
@@ -560,9 +568,12 @@ def main():
                 fail("the external tier supports only agentic mode")
             model_id, context = external_model(args.server_url)
             name = f"external-{re.sub(r'[^A-Za-z0-9._-]+', '-', model_id)}"
+            if args.effort:
+                name += f"-{args.effort}"
             log(f"== {name}: {model_id} at {args.server_url}, {context // 1024}k context")
             server = contextlib.nullcontext()
-            entry = {"tier": name, "server_url": args.server_url, "model": model_id}
+            entry = {"tier": name, "server_url": args.server_url, "model": model_id,
+                     "effort": args.effort}
             target = {"name": name, "base_url": args.server_url, "model_id": model_id,
                       "context": context, "metrics_port": None}
         else:
