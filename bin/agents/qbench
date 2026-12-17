@@ -7,15 +7,20 @@ For each tier, launches llama-server with exactly the arguments qcode uses
 (via `qcode --server-args`), on its own port so a running qcode session is
 left alone, then times a fixed set of requests: short prose and code
 prompts, and long prompts of real text from a pinned dotfiles commit.
+The external tier instead measures whatever model a separately run
+OpenAI-compatible server has loaded, if that server reports llama-server's
+timings with its responses, as Strata does.
 
 Results go to a JSON file per run; --report summarizes one or more of them,
 e.g. from both machines side by side.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import statistics
@@ -25,11 +30,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 # Note: pinned so that every machine benchmarks against the same long prompts.
-CORPUS_COMMIT = "7e5a29c66e90e1a05d848c99750146dcc9f24336"
+# It must be a pushed commit, or other machines will lack it.
+CORPUS_COMMIT = "f72f048cb41a4ca1f8b0e432ed1480210acfd9f4"
 
 SHORT_CASES = {
     "prose": "Explain in about 300 words why the sky is blue, for a curious ten-year-old.",
@@ -96,12 +103,38 @@ def port_in_use(port):
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
-def request(port, path, payload=None, timeout=1800):
+def request(server, path, payload=None, timeout=1800):
+    """A JSON request to a server, given as a local port or a base URL."""
+    base = f"http://127.0.0.1:{server}" if isinstance(server, int) else server
     data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+    req = urllib.request.Request(f"{base}{path}", data=data,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.loads(response.read())
+
+
+def external_model(base_url):
+    """The id and context length of the model an external server has loaded."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/models", timeout=10) as response:
+            listing = json.loads(response.read())
+    except OSError as e:
+        fail(f"no server at {base_url} ({e}); start it, or pass --server-url")
+    models = [m for m in listing.get("data", [])
+              if m.get("status", {}).get("value", "loaded") == "loaded"]
+    if not models:
+        fail(f"no model loaded at {base_url}")
+    model = models[0]
+    context = (model.get("context_length") or model.get("max_model_len")
+               or model.get("meta", {}).get("n_ctx"))
+    if not context:
+        log(f"   {base_url} reports no context length; assuming 128k")
+    return model["id"], int(context or 131072)
+
+
+def external_name(model_id):
+    """The name under which results record an external server's model."""
+    return f"external-{re.sub(r'[^A-Za-z0-9._-]+', '-', model_id)}"
 
 
 class Server:
@@ -197,17 +230,47 @@ def long_prompt(port, ids, tokens):
     return request(port, "/detokenize", {"tokens": ids[:tokens]})["content"]
 
 
-def run_case(port, prompt, max_tokens):
+def estimated_prompt(server, model, corpus, tokens):
+    """About the first `tokens` of the corpus, for servers that cannot tokenize.
+
+    Note: the estimate scales from the token count of slices spread over the
+    text, as some files are denser in tokens than others. The second pass
+    samples just the text that the first one settled on. Results record the
+    actual count, and the rates are computed from that.
+    """
+    size = tokens * 3
+    for _ in range(2):
+        step = min(size, len(corpus)) // 64
+        sample = "".join(corpus[i * step:i * step + 256] for i in range(64))
+        counted = run_case(server, sample, 1, model)["prompt_tokens"]
+        size = int(tokens * len(sample) / counted)
+    if len(corpus) < size:
+        fail(f"corpus has only {len(corpus)} characters; need about {size}")
+    return corpus[:size]
+
+
+def run_case(server, prompt, max_tokens, model=None):
+    """Times one request; naming a model marks the server as an external one."""
+    if model:
+        # Note: Strata ignores cache_prompt, so start each prompt differently.
+        prompt = f"Request {uuid.uuid4().hex}.\n\n{prompt}"
     payload = {
+        **({"model": model} if model else {}),
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         # Note: a fresh prompt each time, so prompt speed is never a cache hit.
         "cache_prompt": False,
     }
     started = time.monotonic()
-    response = request(port, "/v1/chat/completions", payload)
+    response = request(server, "/v1/chat/completions", payload)
     wall = time.monotonic() - started
     t = response.get("timings", {})
+    if not t.get("prompt_per_second") or not t.get("predicted_per_second"):
+        fail("the server reports no timings with its responses")
+    # Note: the chat template's first few tokens are the same every time.
+    if t.get("cache_n", 0) > 64:
+        fail(f"the server reused {t['cache_n']} cached prompt tokens, "
+             "so its prompt speed would be wrong")
     result = {
         "wall_s": round(wall, 3),
         "prompt_tokens": t.get("prompt_n"),
@@ -223,12 +286,21 @@ def run_case(port, prompt, max_tokens):
 
 
 def bench_tier(tier, args, corpus):
-    log_path = results_dir / f"llama-server-{tier}.log"
-    log(f"== {tier}: starting llama-server on port {args.port}")
-    with Server(tier, args.port, log_path) as server:
-        context = int(arg_value(server.args, "-c") or 0)
-        log(f"   ready in {server.load_seconds:.0f}s; warming up")
-        run_case(args.port, SHORT_CASES["prose"], 32)
+    if tier == "external":
+        model, context = external_model(args.server_url)
+        label = external_name(model)
+        address = args.server_url.rstrip("/").removesuffix("/v1")
+        log(f"== {label}: {model} at {args.server_url}, {context // 1024}k context; warming up")
+        manager = contextlib.nullcontext()
+    else:
+        model, address = None, args.port
+        log(f"== {tier}: starting llama-server on port {args.port}")
+        manager = Server(tier, args.port, results_dir / f"llama-server-{tier}.log")
+    with manager as server:
+        if server:
+            context = int(arg_value(server.args, "-c") or 0)
+            log(f"   ready in {server.load_seconds:.0f}s; warming up")
+        run_case(address, SHORT_CASES["prose"], 32, model)
         cases = []
         corpus_ids = None
         for name in args.cases:
@@ -239,17 +311,30 @@ def bench_tier(tier, args, corpus):
                 if size + args.max_tokens + 512 > context:
                     log(f"   {name}: skipped, beyond the {context // 1024}k context")
                     continue
-                if corpus_ids is None:
-                    corpus_ids = request(args.port, "/tokenize", {"content": corpus})["tokens"]
-                prompt = long_prompt(args.port, corpus_ids, size) + LONG_QUESTION
+                if server is None:
+                    prompt = estimated_prompt(address, model, corpus, size) + LONG_QUESTION
+                else:
+                    if corpus_ids is None:
+                        corpus_ids = request(address, "/tokenize", {"content": corpus})["tokens"]
+                    prompt = long_prompt(address, corpus_ids, size) + LONG_QUESTION
             for run in range(args.runs):
-                result = run_case(args.port, prompt, args.max_tokens)
+                result = run_case(address, prompt, args.max_tokens, model)
                 result.update(case=name, run=run + 1)
                 cases.append(result)
                 accept = (f", accept {result['draft_accept']:.0%}"
                           if "draft_accept" in result else "")
                 log(f"   {name} #{run + 1}: prompt {result['prompt_tps']:.0f} tok/s, "
                     f"gen {result['gen_tps']:.1f} tok/s{accept}, {result['wall_s']:.1f}s")
+        if server is None:
+            return {
+                "tier": label,
+                "server_url": args.server_url,
+                "model": model,
+                "context": context,
+                "load_s": None,
+                "peak_rss_gib": None,
+                "cases": cases,
+            }
         return {
             "tier": tier,
             "server_args": server.args,
@@ -299,13 +384,16 @@ def report(paths):
 def main():
     parser = argparse.ArgumentParser(description="Measure the speed of qcode's local model tiers.")
     parser.add_argument("tiers", nargs="*", default=["flash-large", "qwen4-35b-low"],
-                        help="qcode tiers to measure (default: flash-large qwen4-35b-low)")
+                        help="qcode tiers to measure, or external for the model a running "
+                             "server has loaded (default: flash-large qwen4-35b-low)")
     parser.add_argument("--cases", default=",".join([*SHORT_CASES, *LONG_CASES]),
                         help="comma-separated cases (default: %(default)s)")
     parser.add_argument("--runs", type=int, default=3, help="runs per case (default: 3)")
     parser.add_argument("--max-tokens", type=int, default=512,
                         help="tokens generated per request (default: 512)")
     parser.add_argument("--port", type=int, default=8091, help="server port (default: 8091)")
+    parser.add_argument("--server-url", default="http://127.0.0.1:8080/v1",
+                        help="the external tier's server (default: %(default)s)")
     parser.add_argument("--report", nargs="+", metavar="JSON",
                         help="summarize saved results instead of measuring")
     args = parser.parse_args()
@@ -318,7 +406,7 @@ def main():
     unknown = [c for c in args.cases if c not in SHORT_CASES and c not in LONG_CASES]
     if unknown:
         fail(f"unknown case(s): {', '.join(unknown)}")
-    if not shutil.which("llama-server"):
+    if set(args.tiers) != {"external"} and not shutil.which("llama-server"):
         fail("llama.cpp is not installed; run 'pack install --with ai' first")
 
     results_dir.mkdir(parents=True, exist_ok=True)

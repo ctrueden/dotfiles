@@ -420,25 +420,6 @@ def sit_agentic(target, problem, args, run_dir):
     return result
 
 
-def external_model(base_url):
-    """The id and context length of the model an external server has loaded."""
-    try:
-        with urllib.request.urlopen(f"{base_url}/models", timeout=10) as response:
-            listing = json.loads(response.read())
-    except OSError as e:
-        fail(f"no server at {base_url} ({e}); start it, or pass --server-url")
-    models = [m for m in listing.get("data", [])
-              if m.get("status", {}).get("value", "loaded") == "loaded"]
-    if not models:
-        fail(f"no model loaded at {base_url}")
-    model = models[0]
-    context = (model.get("context_length") or model.get("max_model_len")
-               or model.get("meta", {}).get("n_ctx"))
-    if not context:
-        log(f"   {base_url} reports no context length; assuming 128k")
-    return model["id"], int(context or 131072)
-
-
 def battery_percent():
     """The battery charge on a Mac, or None without one."""
     if not shutil.which("pmset"):
@@ -566,8 +547,8 @@ def main():
         if tier == "external":
             if args.mode != "agentic":
                 fail("the external tier supports only agentic mode")
-            model_id, context = external_model(args.server_url)
-            name = f"external-{re.sub(r'[^A-Za-z0-9._-]+', '-', model_id)}"
+            model_id, context = qbench.external_model(args.server_url)
+            name = qbench.external_name(model_id)
             if args.effort:
                 name += f"-{args.effort}"
             log(f"== {name}: {model_id} at {args.server_url}, {context // 1024}k context")
