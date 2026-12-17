@@ -1,7 +1,16 @@
 #!/bin/sh
 
 # Moves directories from their old spots in $HOME to where lib/env.conf and
-# lib/env-unix.conf now point. Safe to rerun.
+# lib/env-unix.conf now point, and removes obsolete ones. Safe to rerun.
+
+# zshrc now clones zpm under $XDG_DATA_HOME, so its old clone is obsolete.
+# Note: zpm's startup cache has the old path baked in, so it must go too.
+# This precedes the Windows check because zshrc relocates zpm there as well.
+if [ -d "$HOME/.zpm" ]; then
+  echo "Warning: deleting $HOME/.zpm, an obsolete clone of zpm." >&2
+  (set -x; rm -rf "$HOME/.zpm" \
+    "${ZSH_TMP_DIR:-${TMPDIR:-/tmp}/zsh-$(id -u)}"/zpm-cache*)
+fi
 
 case "$(uname)" in
   MINGW*|MSYS*|CYGWIN*) exit 0 ;;
