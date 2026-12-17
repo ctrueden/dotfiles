@@ -122,10 +122,6 @@ apt|brew|scoop:gettext
 apt|brew:shared-mime-info
 apt|brew|scoop:zstd
 
-# web browsers
-winget:Mozilla.Firefox | cask|custom:firefox
-cask:google-chrome | winget:Google.Chrome.EXE | apt:google-chrome-stable  repo=google-chrome  # For dev testing, not my daily driver.
-
 # terminal apps
 cask|custom:font-hack-nerd-font | scoop:nerd-fonts/Hack-NF  gui
 cask|custom:kitty  gui
@@ -154,6 +150,10 @@ winget:9MSMLRH6LZF3  gui  # Windows Notepad, from the Microsoft Store.
 apt|cask:libreoffice | winget:TheDocumentFoundation.LibreOffice  gui
 apt|cask:vlc | winget:VideoLAN.VLC  gui
 winget:AgileBits.1Password | cask|custom:1password  gui
+
+[browsers]
+winget:Mozilla.Firefox | cask|custom:firefox
+cask:google-chrome | winget:Google.Chrome.EXE | apt:google-chrome-stable  repo=google-chrome  # For dev testing, not my daily driver.
 
 [media]  # tools for working with and converting media files
 apt|brew|scoop:ffmpeg
