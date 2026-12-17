@@ -15,6 +15,9 @@ checkout = git clone git@github.com:ctrueden/RustFDCT
 [code/loci/adaptive-coloc]
 checkout = git clone git@github.com:uw-loci/adaptive-coloc
 
+[code/loci/agent-skills]
+checkout = git clone git@github.com:uw-loci/agent-skills
+
 [code/loci/calendars.loci.wisc.edu]
 checkout = git clone git@github.com:uw-loci/calendars.loci.wisc.edu
 
