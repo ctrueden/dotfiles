@@ -1,15 +1,17 @@
 #!/bin/sh
 
-# Runs Qwen Code against a local Qwen model, served by llama-server from a
-# pinned, pre-quantized download, by Strata, or by a separately run server.
+# Runs Qwen Code or OpenCode against a local Qwen model, served by llama-server
+# from a pinned, pre-quantized download, by Strata, or by a separately run server.
 
 set -eu
 
 usage() {
   cat <<EOF
-Usage: qcode [--tier TIER] [-y|--yes] [--force] [--setup] [--status] [--stop] [-- QWEN_ARGS...]
+Usage: qcode [--tier TIER] [--harness HARNESS] [-y|--yes] [--force] [--setup]
+             [--status] [--stop] [-- HARNESS_ARGS...]
 
-Runs Qwen Code with a local Qwen model, downloading it on first use.
+Runs Qwen Code, or another harness, with a local Qwen model, downloading the
+model on first use.
 
 Options:
   --tier TIER  Select a role or a tier. The roles are set per machine (see
@@ -30,8 +32,12 @@ Options:
                                server_context say otherwise.
                Aliases: flash, flash-128k -> flash-large
                Tiers tried and dropped are listed in docs/local-models.md.
+  --harness HARNESS
+               The coding agent to run: qwen (Qwen Code) or opencode. The
+               default is \$QCODE_HARNESS, or else qwen. Run this way,
+               OpenCode can use only the local model, not any cloud ones.
   -y, --yes    Do not ask before downloading missing models.
-  --force      Allow another local Qwen session to use the same server.
+  --force      Allow another qcode session to use the same server.
   --setup      Download missing models, then exit. For a Strata tier, also
                leave Strata serving it, e.g. for qbench or qexam to measure.
   --status     Show the configured tiers and which servers are running.
@@ -45,7 +51,7 @@ EOF
 }
 
 fail() {
-  echo "qwen: $*" >&2
+  echo "qcode: $*" >&2
   exit 1
 }
 
@@ -64,6 +70,7 @@ log_file="$state_dir/llama-server.log"
 strata_log="$state_dir/strata-launch.log"
 port=8080
 tier=smart
+harness=${QCODE_HARNESS:-qwen}
 yes=
 force=
 setup=
@@ -78,6 +85,10 @@ while [ $# -gt 0 ]; do
       shift
       test $# -gt 0 || fail "--tier needs a tier name; see --help"
       tier=$1 ;;
+    --harness)
+      shift
+      test $# -gt 0 || fail "--harness needs a name; see --help"
+      harness=$1 ;;
     -y|--yes) yes=1 ;;
     --force) force=1 ;;
     --setup) setup=1 ;;
@@ -109,6 +120,11 @@ case "$tier" in
   *) valid_tier "$tier" || fail "unknown tier: $tier" ;;
 esac
 
+case "$harness" in
+  qwen|opencode) ;;
+  *) fail "unknown harness: $harness" ;;
+esac
+
 script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 
 find_qwen() {
@@ -136,12 +152,19 @@ find_qwen() {
   return 1
 }
 
-qwen_bin=$(find_qwen) || fail "Qwen Code is not installed; run 'pack install --with ai' first"
+case "$harness" in
+  qwen)
+    harness_bin=$(find_qwen) ||
+      fail "Qwen Code is not installed; run 'pack install --with ai' first" ;;
+  opencode)
+    harness_bin=$(command -v opencode) ||
+      fail "OpenCode is not installed; run 'pack install --with ai' first" ;;
+esac
 has curl || fail "curl is required"
 # Note: checked up front, since a missing checksum tool must not be mistaken
 # for a checksum mismatch and delete a downloaded shard.
 has sha256sum || fail "sha256sum is required"
-has node || fail "Node.js is required to configure Qwen Code; run 'pack install' first"
+has node || fail "Node.js is required to configure the harness; run 'pack install' first"
 
 # Fills in any settings that the machine's config file does not set.
 # Note: chosen by qbench and qexam; docs/local-models.md has the results.
@@ -448,6 +471,53 @@ fs.renameSync(temporary, settings);
 EOF
 }
 
+# Prints OpenCode settings that make the local model the only one available.
+# Note: the policies matter. With --prompt, OpenCode 2.5.1 ignores the model
+# setting, and would send the prompt to its own default, a cloud model. With
+# them, it fails instead; "run" and "mini --prompt" do use the local model.
+opencode_settings() { # context base_url model_id name
+  node - "$tier" "$@" <<'EOF'
+const [tier, context, baseURL, id, name] = process.argv.slice(2);
+const strata = tier.startsWith('strata-');
+const model = {
+  name,
+  type: 'chat',
+  capabilities: {
+    tools: true,
+    input: strata ? ['text', 'image'] : ['text'],
+    output: ['text'],
+  },
+  compatibility: { reasoningField: 'reasoning_content' },
+  limit: { context: Number(context), input: Number(context) - 4096, output: 16384 },
+};
+// Note: the llama-server tiers set the effort in the server's arguments.
+if (strata || tier === 'external') {
+  const effort = ['low', 'medium', 'high'];
+  model.capabilities.reasoning = { supported: true, effort, toggle: true };
+  model.variants = effort.map(e => ({ id: e, settings: { reasoningEffort: e } }));
+}
+if (strata) model.settings = { reasoningEffort: 'low' };
+// Note: reading a long prompt can outlast the default timeouts of 5 minutes.
+const timeout = 1200000;
+console.log(JSON.stringify({
+  model: `qcode/${id}`,
+  share: 'disabled',
+  policies: [
+    { action: 'provider.use', resource: '*', effect: 'deny' },
+    { action: 'provider.use', resource: 'qcode', effect: 'allow' },
+  ],
+  providers: {
+    qcode: {
+      package: '@opencode/ai/providers/openai-compatible',
+      name: 'qcode (local)',
+      settings: { baseURL, apiKey: 'local', headerTimeout: timeout, chunkTimeout: timeout },
+      models: { [id]: model },
+    },
+  },
+}));
+EOF
+}
+
 is_strata_tier() {
   case "$1" in strata-*) return 0 ;; *) return 1 ;; esac
 }
@@ -463,7 +533,7 @@ strata_model_id() { # tier
 # Runs strata launch with a tier's settings, plus any further arguments.
 # Note: these are spelled out, not read from a preset, as presets are saved
 # per machine. Only Qwen4 has an effort setting in Strata; for other models,
-# Qwen Code sends the effort last chosen in it.
+# the harness sends it: Qwen Code the one last chosen in it, OpenCode low.
 strata_launch() { # tier args...
   strata_tier=$1
   shift
@@ -591,23 +661,35 @@ if [ -n "$stop" ]; then
   exit
 fi
 
-# Note: Qwen Code aborts any single response that streams for over 15 minutes,
-# which a slow tier can need when it thinks at length; disable that cap.
-run_qwen() { # base_url model_id qwen_args...
-  qwen_url=$1
-  qwen_model=$2
-  shift 2
-  DOTFILES_LOCAL_LLM_KEY=local \
-  OPENAI_API_KEY=local \
-  OPENAI_BASE_URL="$qwen_url" \
-  OPENAI_MODEL="$qwen_model" \
-  QWEN_MODEL="$qwen_model" \
-  QWEN_STREAM_MAX_LIFETIME_MS=0 \
-  "$qwen_bin" --model "$qwen_model" "$@"
+# Runs the harness with a served model and any further arguments.
+run_harness() { # context base_url model_id name harness_args...
+  run_context=$1
+  run_url=$2
+  run_model=$3
+  run_name=$4
+  shift 4
+  case "$harness" in
+    qwen)
+      configure_qwen "$run_context" "$run_url" "$run_model" "$run_name"
+      # Note: Qwen Code aborts any single response that streams for over 15
+      # minutes, which a slow tier can need when it thinks at length; disable
+      # that cap.
+      DOTFILES_LOCAL_LLM_KEY=local \
+      OPENAI_API_KEY=local \
+      OPENAI_BASE_URL="$run_url" \
+      OPENAI_MODEL="$run_model" \
+      QWEN_MODEL="$run_model" \
+      QWEN_STREAM_MAX_LIFETIME_MS=0 \
+      "$harness_bin" --model "$run_model" "$@" ;;
+    opencode)
+      run_settings=$(opencode_settings "$run_context" "$run_url" "$run_model" "$run_name")
+      # Note: OpenCode's shared background service would ignore these settings.
+      OPENCODE_CONFIG_CONTENT="$run_settings" "$harness_bin" --standalone "$@" ;;
+  esac
 }
 
-# Note: the external server is run separately, so qcode only points Qwen Code
-# at it, using the server's own model id, by which servers that host several
+# Note: the external server is run separately, so qcode only points the
+# harness at it, using the server's own model id, by which servers that host several
 # models (Strata, llama-swap) route requests.
 if [ "$tier" = external ]; then
   test -z "$print_server_args" || fail "the external tier uses a separately run server"
@@ -621,10 +703,9 @@ if [ "$tier" = external ]; then
     printf 'qcode: %s reports no context length; assuming 128k (set server_context in %s)\n' \
       "$server_url" "$config" >&2
   fi
-  configure_qwen "$model_context" "$server_url" "$model_id" "External $model_id"
   printf 'qcode: using %s at %s (%sk context)\n' \
     "$model_id" "$server_url" "$((model_context / 1024))" >&2
-  run_qwen "$server_url" "$model_id" "$@"
+  run_harness "$model_context" "$server_url" "$model_id" "External $model_id" "$@"
   exit
 fi
 
@@ -661,7 +742,7 @@ if [ -n "$force" ] && test -d "$lock"; then
     *)
       if kill -0 "$lock_pid" 2>/dev/null; then
         tier_loaded ||
-          fail "--force can share only the tier already loaded by the active Qwen session"
+          fail "--force can share only the tier already loaded by the active qcode session"
       fi ;;
   esac
 fi
@@ -671,15 +752,15 @@ if [ -z "$force" ]; then
     lock_pid=$(cat "$lock/pid" 2>/dev/null || true)
     case "$lock_pid" in
       *[!0-9]*|'')
-        fail "another local Qwen session is initializing; retry shortly" ;;
+        fail "another qcode session is initializing; retry shortly" ;;
     esac
     if kill -0 "$lock_pid" 2>/dev/null; then
-      fail "another local Qwen session is active (PID $lock_pid); use --force to share the server"
+      fail "another qcode session is active (PID $lock_pid); use --force to share the server"
     fi
     rm -f "$lock/pid"
     rmdir "$lock" 2>/dev/null ||
-      fail "cannot clear stale local Qwen lock: $lock"
-    mkdir "$lock" || fail "cannot create local Qwen lock: $lock"
+      fail "cannot clear stale qcode lock: $lock"
+    mkdir "$lock" || fail "cannot create qcode lock: $lock"
   fi
   printf '%s\n' "$$" > "$lock/pid"
   trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || true' EXIT HUP INT TERM
@@ -689,13 +770,10 @@ if is_strata_tier "$tier"; then
   start_strata "$tier"
   test -z "$setup" || exit 0
   model_id=$(strata_model_id "$tier")
-  configure_qwen "$tier_context" "http://127.0.0.1:$port/v1" "$model_id" "Strata $model_id"
-  run_qwen "http://127.0.0.1:$port/v1" "$model_id" "$@"
+  run_harness "$tier_context" "http://127.0.0.1:$port/v1" "$model_id" "Strata $model_id" "$@"
   exit
 fi
 
 start_server
-configure_qwen "$tier_context" "http://127.0.0.1:$port/v1" \
-  "dotfiles-local-llama-$tier" "Local $(tier_label "$tier") $tier (llama.cpp)"
-
-run_qwen "http://127.0.0.1:$port/v1" "dotfiles-local-llama-$tier" "$@"
+run_harness "$tier_context" "http://127.0.0.1:$port/v1" "dotfiles-local-llama-$tier" \
+  "Local $(tier_label "$tier") $tier (llama.cpp)" "$@"

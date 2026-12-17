@@ -27,6 +27,12 @@ models are named `external-MODEL`. The `external` tier remains for other servers
 The desktop's smart model is a far smaller quant (IQ1_M, about 1.75 bits per
 weight) than the MacBook's UD-Q3_K_XL, so the two smart roles are not equivalent.
 
+`qcode --harness opencode` (or `QCODE_HARNESS=opencode`) runs OpenCode instead
+of Qwen Code, on the same tiers, allowing it only the local model. Its opening
+prompt is smaller (7.9k tokens against Qwen Code's 13k), which saves a few
+seconds per session, but it is not measured by `qexam`. Its `--prompt` option
+does not work there; `qcode --harness opencode -- run "..."` does.
+
 `qcode` turns off Qwen Code's automatic memory. Before each prompt, it asked the
 model which saved memories were relevant, for up to 30 seconds, while the prompt
 waited, as these servers handle one request at a time. A 4B model used up the
