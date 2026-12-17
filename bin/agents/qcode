@@ -1,17 +1,15 @@
 #!/bin/sh
 
-# Runs Qwen Code against a local Qwen model: fitted by shoehorn, or a pinned
-# pre-quantized download.
+# Runs Qwen Code against a local Qwen model, from a pinned, pre-quantized
+# download or a separately run server.
 
 set -eu
 
 usage() {
   cat <<EOF
-Usage: qcode [--tier TIER] [-y|--yes] [--force] [--setup] [--status] [--cleanup] [-- QWEN_ARGS...]
+Usage: qcode [--tier TIER] [-y|--yes] [--force] [--setup] [--status] [-- QWEN_ARGS...]
 
-Runs Qwen Code with a local Qwen model. On first use of the fitted tiers,
-prompts for the machine type and usable model memory, then fits missing
-models. The other tiers download pinned, pre-quantized Unsloth GGUFs.
+Runs Qwen Code with a local Qwen model, downloading it on first use.
 
 Options:
   --tier TIER  Select a role or a tier. The roles are set per machine (see
@@ -21,23 +19,18 @@ Options:
                Tiers:
                  flash-large   Qwen3.8-Flash-Next 125B MoE (128k context)
                  qwen4-35b-low Qwen4-35B-A3B MoE, UD-Q4_K_XL, low reasoning effort (128k)
-                 large         Local fit (up to 128k context)
-                 medium        Local fit (up to 64k context)
-                 small         Local fit (32k context; short answers)
                  external      A model on an OpenAI-compatible server run
                                separately, such as Strata. qcode launches
                                nothing; it uses server_url from the config
                                (default http://127.0.0.1:8080/v1), and the
                                server's loaded model and context unless
                                server_model or server_context say otherwise.
-               Aliases: flash, flash-128k -> flash-large; balanced -> medium;
-                        strata -> external
+               Aliases: flash, flash-128k -> flash-large; strata -> external
                Tiers tried and dropped are listed in docs/local-models.md.
-  -y, --yes    Do not ask before fitting missing models.
+  -y, --yes    Do not ask before downloading missing models.
   --force      Allow another local Qwen session to use the same server.
-  --setup      Fit missing models, then exit.
+  --setup      Download missing models, then exit.
   --status     Show the configured tiers and llama-server status.
-  --cleanup    Delete cached unquantized source models, keeping imatrix data.
   --server-args
                Print the tier's llama-server arguments, one per line, then exit.
 EOF
@@ -56,8 +49,6 @@ state_home=${XDG_STATE_HOME:-$HOME/.local/state}
 config_dir="$config_home/qwen-local"
 config="$config_dir/config"
 models="$data_home/llm/models"
-# Note: shoehorn hardcodes $HOME/.cache/shoehorn and ignores XDG_CACHE_HOME.
-cache_dir="$HOME/.cache/shoehorn"
 state_dir="$state_home/qwen-local"
 pid_file="$state_dir/llama-server.pid"
 model_file="$state_dir/llama-server.model"
@@ -68,7 +59,6 @@ yes=
 force=
 setup=
 status=
-cleanup=
 print_server_args=
 
 while [ $# -gt 0 ]; do
@@ -81,7 +71,6 @@ while [ $# -gt 0 ]; do
     --force) force=1 ;;
     --setup) setup=1 ;;
     --status) status=1 ;;
-    --cleanup) cleanup=1 ;;
     --server-args) print_server_args=1 ;;
     -h|--help) usage; exit ;;
     --) shift; break ;;
@@ -92,14 +81,13 @@ done
 
 # Normalize tier aliases; the roles resolve once the machine config is loaded.
 case "$tier" in
-  balanced) tier=medium ;;
   flash|flash-128k) tier=flash-large ;;
   strata) tier=external ;;
 esac
 
 valid_tier() {
   case "$1" in
-    large|medium|small|flash-large|qwen4-35b-low|external) return 0 ;;
+    flash-large|qwen4-35b-low|external) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -143,114 +131,25 @@ has curl || fail "curl is required"
 has sha256sum || fail "sha256sum is required"
 has node || fail "Node.js is required to configure Qwen Code; run 'pack install' first"
 
-prompt() { # prompt default
-  test -t 0 || fail "initial hardware setup needs an interactive terminal"
-  printf '%s [%s] ' "$1" "$2" >&2
-  read -r answer </dev/tty
-  test -n "$answer" && printf '%s\n' "$answer" || printf '%s\n' "$2"
-}
-
-configure_hardware() {
-  mkdir -p "$config_dir"
-  backend=$(prompt "Backend (macos or nvidia)?" "$(uname | grep -q Darwin && echo macos || echo nvidia)")
-  case "$backend" in macos|nvidia) ;; *) fail "backend must be macos or nvidia" ;; esac
-  case "$backend" in
-    macos) memory_prompt="Total unified memory in GiB?" ;;
-    nvidia) memory_prompt="Total NVIDIA VRAM in GiB? (use the card's advertised capacity)" ;;
-  esac
-  memory_gib=$(prompt "$memory_prompt" "")
-  case "$memory_gib" in *[!0-9]*|'') fail "memory must be a whole number of GiB" ;; esac
-
-  hardware_defaults
-
-  cat > "$config.tmp" <<EOF
-backend=$backend
-memory_gib=$memory_gib
-large_repo=$large_repo
-medium_repo=$medium_repo
-small_repo=$small_repo
-large_context=$large_context
-medium_context=$medium_context
-small_context=$small_context
-kv=$kv
-medium_budget=$medium_budget
-reserve=$reserve
-smart_tier=$smart_tier
-fast_tier=$fast_tier
-server_url=$server_url
-server_model=$server_model
-server_context=$server_context
-EOF
-  mv "$config.tmp" "$config"
-}
-
-# Fills in any settings not already set, according to backend and memory_gib.
-hardware_defaults() {
-  case "$backend" in
-    macos)
-      if [ "$memory_gib" -ge 64 ]; then
-        # Note: chosen by qbench and qexam on a 128 GiB M4 Max; see
-        # docs/local-models.md for the tiers that lost and why.
-        : "${smart_tier:=flash-large}"
-        : "${fast_tier:=qwen4-35b-low}"
-        : "${large_repo:=empero-ai/Qwen3.8-35B-A3B-Distill-GGUF}"
-        : "${medium_repo:=empero-ai/Qwen3.8-9B-Distill-GGUF}"
-        : "${small_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
-      else
-        : "${large_repo:=empero-ai/Qwen3.8-9B-Distill-GGUF}"
-        : "${medium_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
-        : "${small_repo:=empero-ai/Qwen3.8-2B-Distill-GGUF}"
-      fi
-      : "${kv:=f16}"
-      : "${reserve:=12GiB}"
-      ;;
-    nvidia)
-      # Note: a separately run server such as Strata fits far larger MoE models
-      # than an NVIDIA card holds, by streaming experts from system RAM; switch
-      # models in that server. The fitted tiers remain for machines without one.
+# Fills in any settings that the machine's config file does not set.
+# Note: chosen by qbench and qexam; docs/local-models.md has the results.
+default_settings() {
+  case "$(uname)" in
+    Darwin)
+      : "${smart_tier:=flash-large}"
+      : "${fast_tier:=qwen4-35b-low}" ;;
+    *)
       : "${smart_tier:=external}"
-      : "${fast_tier:=external}"
-      if [ "$memory_gib" -le 15 ]; then
-        : "${large_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
-        : "${medium_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
-      else
-        : "${large_repo:=empero-ai/Qwen3.8-9B-Distill-GGUF}"
-        : "${medium_repo:=empero-ai/Qwen3.8-4B-Distill-GGUF}"
-      fi
-      : "${small_repo:=empero-ai/Qwen3.8-2B-Distill-GGUF}"
-      # Note: a 4B model's q8_0 KV cache needs ~8.8 GiB at 128k and ~4.4 GiB
-      # at 64k, so smaller cards must trade context for weight precision.
-      if [ "$memory_gib" -le 8 ]; then
-        : "${large_context:=49152}"
-        : "${medium_context:=32768}"
-        : "${medium_budget:=6GiB}"
-      elif [ "$memory_gib" -le 15 ]; then
-        : "${large_context:=65536}"
-      fi
-      : "${kv:=q8_0}"
-      : "${reserve:=1GiB}"
-      ;;
+      : "${fast_tier:=external}" ;;
   esac
-  : "${large_context:=131072}"
-  : "${medium_context:=65536}"
-  : "${small_context:=32768}"
-  : "${medium_budget:=}"
-  : "${smart_tier:=large}"
-  : "${fast_tier:=small}"
-  : "${server_url:=${strata_url:-http://127.0.0.1:8080/v1}}"
+  : "${server_url:=http://127.0.0.1:8080/v1}"
   : "${server_model:=}"
   : "${server_context:=}"
 }
 
-test -f "$config" || configure_hardware
-. "$config"
-
-# Note: configs written before the tier rename use the old setting names.
-large_repo=${large_repo:-${smart_repo:-}}
-medium_repo=${medium_repo:-${balanced_repo:-}}
-small_repo=${small_repo:-${fast_repo:-}}
-medium_budget=${medium_budget:-${balanced_budget:-}}
-hardware_defaults
+# Note: the config is optional shell code that sets any of the variables above.
+test ! -f "$config" || . "$config"
+default_settings
 
 case "$tier" in
   smart) tier=$smart_tier ;;
@@ -259,16 +158,8 @@ esac
 test "$tier" != strata || tier=external
 valid_tier "$tier" || fail "unknown tier in $config: $tier"
 
-# Note: tiers with a download manifest skip shoehorn and fetch pinned files.
-is_download_tier() {
-  case "$1" in flash-large|qwen4-35b-low) return 0 ;; *) return 1 ;; esac
-}
-
 tier_repo() {
   case "$1" in
-    large) printf '%s\n' "$large_repo" ;;
-    medium) printf '%s\n' "$medium_repo" ;;
-    small) printf '%s\n' "$small_repo" ;;
     flash-large) printf '%s\n' "unsloth/Qwen3.8-Flash-Next-GGUF" ;;
     qwen4-35b-low) printf '%s\n' "unsloth/Qwen4-35B-A3B-GGUF" ;;
   esac
@@ -278,29 +169,11 @@ tier_label() {
   case "$1" in
     flash-large) printf '%s\n' "Qwen3.8-Flash-Next" ;;
     qwen4-35b-low) printf '%s\n' "Qwen4-35B-A3B" ;;
-    *) printf '%s\n' "Qwen3.8" ;;
   esac
 }
 
-tier_budget() {
-  case "$1" in medium) printf '%s\n' "$medium_budget" ;; *) printf '\n' ;; esac
-}
-
-tier_context() {
-  case "$1" in
-    flash-large|qwen4-35b-low) printf '%s\n' 131072 ;;
-    large) printf '%s\n' "$large_context" ;;
-    medium) printf '%s\n' "$medium_context" ;;
-    small) printf '%s\n' "$small_context" ;;
-  esac
-}
-
-tier_kv() {
-  case "$1" in
-    flash-large|qwen4-35b-low) printf '%s\n' q8_0 ;;
-    *) printf '%s\n' "$kv" ;;
-  esac
-}
+# Every downloaded tier has room for this much context, in tokens.
+tier_context=131072
 
 # Note: each download is pinned to a commit, so that a resumed download can
 # never splice two revisions of a shard together the way a mutable branch would.
@@ -360,10 +233,6 @@ tier_model() {
       printf '%s/UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf\n' "$(download_dir "$1")" ;;
     qwen4-35b-low)
       printf '%s/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n' "$(download_dir "$1")" ;;
-    *)
-      model_context=$(tier_context "$1")
-      printf '%s/qwen38-%s-%s-%sg-%sk.gguf\n' \
-        "$models" "$1" "$backend" "$memory_gib" "$((model_context / 1024))" ;;
   esac
 }
 
@@ -435,40 +304,6 @@ $(download_manifest "$1")
 EOF
 }
 
-fit_missing_models() {
-  if is_download_tier "$tier"; then
-    download_models "$tier"
-    return
-  fi
-
-  missing=
-  for requested_tier in large medium small; do
-    test -f "$(tier_model "$requested_tier")" ||
-      missing="${missing}${missing:+ }${requested_tier}"
-  done
-  test -z "$missing" && return
-  has shoehorn || fail "shoehorn is not installed; run 'pack install --with ai' first"
-
-  if [ -z "$yes" ]; then
-    test -t 0 || fail "model setup needs an interactive terminal; rerun with -y"
-    printf 'Fitting local Qwen models (%s) may take a long time and download large files. Continue? [y/N] ' "$missing" >&2
-    read -r answer </dev/tty
-    case "$answer" in y|Y|yes|YES) ;; *) exit 0 ;; esac
-  fi
-
-  mkdir -p "$models"
-  for requested_tier in large medium small; do
-    model=$(tier_model "$requested_tier")
-    test -f "$model" && continue
-    repo=$(tier_repo "$requested_tier")
-    budget=$(tier_budget "$requested_tier")
-    model_context=$(tier_context "$requested_tier")
-    shoehorn fit "$repo" --ctx "$model_context" --kv "$kv" \
-      --reserve "$reserve" --output "$model" \
-      ${budget:+--budget "$budget"}
-  done
-}
-
 server_healthy() {
   curl -fsS --connect-timeout 1 --max-time 2 \
     "http://127.0.0.1:$port/health" >/dev/null 2>&1
@@ -490,9 +325,8 @@ stop_managed_server() {
 # Prints the llama-server arguments for a tier, one per line, minus the
 # host and port, so other tools (qbench) can launch exactly what qcode would.
 server_args() { # tier
-  args_kv=$(tier_kv "$1")
-  printf '%s\n' -m "$(tier_model "$1")" -c "$(tier_context "$1")" -ngl 99 \
-    --cache-type-k "$args_kv" --cache-type-v "$args_kv" -np 1 -fa on
+  printf '%s\n' -m "$(tier_model "$1")" -c "$tier_context" -ngl 99 \
+    --cache-type-k q8_0 --cache-type-v q8_0 -np 1 -fa on
   args_mtp=$(tier_mtp_model "$1")
   test -z "$args_mtp" ||
     printf '%s\n' -md "$args_mtp" --spec-type draft-mtp --spec-draft-n-max 5 -ngld 99
@@ -513,19 +347,10 @@ server_args() { # tier
   printf '%s\n' --alias "dotfiles-local-llama-$1"
 }
 
-tier_installed() { # tier
-  if is_download_tier "$1"; then
-    downloads_installed "$1"
-  else
-    test -f "$(tier_model "$1")"
-  fi
-}
-
 start_server() {
   has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
   requested_model=$(tier_model "$tier")
-  requested_context=$(tier_context "$tier")
-  server_key="$tier:$requested_model:$requested_context"
+  server_key="$tier:$requested_model:$tier_context"
   if test -f "$pid_file" && test -f "$model_file" &&
     test "$(cat "$model_file")" = "$server_key" && server_healthy
   then
@@ -566,9 +391,9 @@ start_server() {
 configure_qwen() { # context base_url model_id name
   settings="$HOME/.qwen/settings.json"
   mkdir -p "$(dirname "$settings")"
-  node - "$settings" "$tier" "$@" <<'EOF'
+  node - "$settings" "$@" <<'EOF'
 const fs = require('fs');
-const [settings, tier, context, baseUrl, id, name] = process.argv.slice(2);
+const [settings, context, baseUrl, id, name] = process.argv.slice(2);
 let config = {};
 try {
   config = JSON.parse(fs.readFileSync(settings, 'utf8'));
@@ -577,19 +402,12 @@ try {
 }
 config.model ??= {};
 config.model.name = id;
-// Note: the small model is too small to cope with project context files, so point
-// Qwen Code at a context file name that does not exist (an empty name is ignored).
-const noContext = ['-'];
-config.context ??= {};
-if (tier === 'small') {
-  config.context.fileName = noContext;
-} else if (JSON.stringify(config.context.fileName) === JSON.stringify(noContext)) {
-  delete config.context.fileName;
-}
 config.modelProviders ??= {};
+// Note: this also drops the entries of tiers that no longer exist.
+const retired = /^dotfiles-local-llama(-(smart|balanced|fast|large|medium|small))?$/;
 const providers = config.modelProviders.openai ?? [];
 config.modelProviders.openai = providers.filter(
-  provider => provider.id !== id && provider.id !== 'dotfiles-local-llama',
+  provider => provider.id !== id && !retired.test(provider.id),
 );
 config.modelProviders.openai.push({
   id,
@@ -607,91 +425,6 @@ const temporary = `${settings}.tmp-${process.pid}`;
 fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 fs.renameSync(temporary, settings);
 EOF
-}
-
-human_size() { # bytes -- human readable size
-  awk -v bytes="$1" 'BEGIN {
-    n = split("B KiB MiB GiB TiB", units, " ")
-    unit = 1
-    while (bytes >= 1024 && unit < n) { bytes /= 1024; unit += 1 }
-    if (unit == 1) printf "%d %s\n", bytes, units[unit]
-    else printf "%.1f %s\n", bytes, units[unit]
-  }'
-}
-
-# Note: recomputing an imatrix means llama-imatrix re-reads the source GGUF, so
-# a cached imatrix is the cheap part of a re-fit. Keep it while freeing sources.
-dir_source_bytes() { # dir -- bytes of unquantized GGUFs directly inside it
-  bytes=0
-  for file in "$1"/*.gguf; do
-    test -f "$file" || continue
-    case "$file" in *.imatrix.gguf) continue ;; esac
-    bytes=$((bytes + $(file_size "$file")))
-  done
-  printf '%s\n' "$bytes"
-}
-
-remove_dir_sources() { # dir -- delete unquantized GGUFs, keep imatrix data
-  for file in "$1"/*.gguf; do
-    test -f "$file" || continue
-    case "$file" in *.imatrix.gguf) continue ;; esac
-    rm -f "$file"
-  done
-  rmdir "$1" 2>/dev/null || true
-}
-
-cache_source_bytes() { # -- unquantized source bytes in the shoehorn cache
-  bytes=0
-  test -d "$cache_dir" || { printf '0\n'; return; }
-  for dir in "$cache_dir"/*/; do
-    test -d "$dir" || continue
-    bytes=$((bytes + $(dir_source_bytes "${dir%/}")))
-  done
-  printf '%s\n' "$bytes"
-}
-
-# Note: shoehorn keeps no record of which source backs which fit, so the source
-# of an interrupted fit is indistinguishable from a consumed one; prompting per
-# repo leaves that judgement to the user. Deleting one only costs a resumed
-# re-download, since shoehorn fetches its sources with curl -C -.
-cleanup_cache() {
-  if ! test -d "$cache_dir"; then
-    printf 'No shoehorn cache at %s\n' "$cache_dir"
-    return
-  fi
-  command -v pgrep >/dev/null 2>&1 &&
-    pgrep -f 'shoehorn fit' >/dev/null 2>&1 &&
-    fail "a shoehorn fit is running; wait for it to finish"
-  total=$(cache_source_bytes)
-  if test "$total" -eq 0; then
-    printf 'Nothing to reclaim in %s\n' "$cache_dir"
-    return
-  fi
-  printf 'Reclaimable: %s of unquantized sources in %s\n' \
-    "$(human_size "$total")" "$cache_dir"
-  freed=0
-  for dir in "$cache_dir"/*/; do
-    test -d "$dir" || continue
-    dir=${dir%/}
-    bytes=$(dir_source_bytes "$dir")
-    test "$bytes" -gt 0 || continue
-    printf '\n%s (%s)\n' "$dir" "$(human_size "$bytes")"
-    if [ -z "$yes" ]; then
-      test -t 0 || fail "cleanup needs an interactive terminal; rerun with -y"
-      printf '  Delete? [y/N] ' >&2
-      read -r answer </dev/tty
-      case "$answer" in y|Y|yes|YES) ;; *) printf '  kept\n'; continue ;; esac
-    fi
-    remove_dir_sources "$dir"
-    freed=$((freed + bytes))
-    printf '  freed %s\n' "$(human_size "$bytes")"
-  done
-  if test "$freed" -eq 0; then
-    printf 'Nothing deleted.\n'
-  else
-    printf '\nFreed %s; kept imatrix and calibration data to speed up re-fits.\n' \
-      "$(human_size "$freed")"
-  fi
 }
 
 # Prints the external server's model id and context length, one per line:
@@ -716,8 +449,6 @@ console.log(model.context_length ?? model.max_model_len ?? model.meta?.n_ctx ?? 
 }
 
 show_status() {
-  printf 'Backend: %s, model memory: %s GiB, reserve: %s\n' \
-    "$backend" "$memory_gib" "$reserve"
   printf 'Roles: smart -> %s, fast -> %s\n' "$smart_tier" "$fast_tier"
   case " $smart_tier $fast_tier " in
     *" external "*|*" strata "*)
@@ -735,30 +466,15 @@ show_status() {
           "${server_model:-loaded model}" "$server_url"
       fi ;;
   esac
-  for requested_tier in flash-large qwen4-35b-low large medium small; do
-    model=$(tier_model "$requested_tier")
-    model_context=$(tier_context "$requested_tier")
-    if is_download_tier "$requested_tier"; then
-      if downloads_installed "$requested_tier"; then
-        printf '%-15s %3sk %s\n' "$requested_tier:" \
-          "$((model_context / 1024))" "$model"
-      else
-        printf '%-15s %3sk not downloaded\n' "$requested_tier:" \
-          "$((model_context / 1024))"
-      fi
-    elif test -f "$model"; then
+  for requested_tier in flash-large qwen4-35b-low; do
+    if downloads_installed "$requested_tier"; then
       printf '%-15s %3sk %s\n' "$requested_tier:" \
-        "$((model_context / 1024))" "$model"
+        "$((tier_context / 1024))" "$(tier_model "$requested_tier")"
     else
-      printf '%-15s %3sk not fitted\n' "$requested_tier:" \
-        "$((model_context / 1024))"
+      printf '%-15s %3sk not downloaded\n' "$requested_tier:" \
+        "$((tier_context / 1024))"
     fi
   done
-  cache_bytes=$(cache_source_bytes)
-  if test "$cache_bytes" -gt 0; then
-    printf 'Cache: %s of unquantized sources in %s (qcode --cleanup)\n' \
-      "$(human_size "$cache_bytes")" "$cache_dir"
-  fi
   if test -f "$pid_file" && server_healthy; then
     printf 'Server: running (PID %s, %s)\n' "$(cat "$pid_file")" "$(cat "$model_file")"
   else
@@ -768,11 +484,6 @@ show_status() {
 
 if [ -n "$status" ]; then
   show_status
-  exit
-fi
-
-if [ -n "$cleanup" ]; then
-  cleanup_cache
   exit
 fi
 
@@ -805,19 +516,18 @@ fi
 
 if [ -n "$print_server_args" ]; then
   has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
-  tier_installed "$tier" || fail "$tier is not installed; run 'qcode --tier $tier --setup'"
+  downloads_installed "$tier" || fail "$tier is not installed; run 'qcode --tier $tier --setup'"
   server_args "$tier"
   exit
 fi
 
-fit_missing_models
+download_models "$tier"
 test -z "$setup" || exit 0
 
 mkdir -p "$state_dir"
 lock="$state_dir/qwen.lock"
 requested_model=$(tier_model "$tier")
-requested_context=$(tier_context "$tier")
-server_key="$tier:$requested_model:$requested_context"
+server_key="$tier:$requested_model:$tier_context"
 if [ -n "$force" ] && test -d "$lock"; then
   lock_pid=$(cat "$lock/pid" 2>/dev/null || true)
   case "$lock_pid" in
@@ -851,11 +561,8 @@ if [ -z "$force" ]; then
 fi
 
 start_server
-configure_qwen "$(tier_context "$tier")" "http://127.0.0.1:$port/v1" \
+configure_qwen "$tier_context" "http://127.0.0.1:$port/v1" \
   "dotfiles-local-llama-$tier" "Local $(tier_label "$tier") $tier (llama.cpp)"
-
-# Note: the small tier is for short answers; cap output so runaway text is cut off early.
-test "$tier" != small || export QWEN_CODE_MAX_OUTPUT_TOKENS=1024
 
 # Note: Qwen Code aborts any single response that streams for over 15 minutes,
 # which a slow tier can need when it thinks at length; disable that cap.

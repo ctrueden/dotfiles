@@ -145,6 +145,14 @@ Dropped
 - **`medium` and `small` on the MacBook** (Qwen3.8 9B and 4B distills, 64k and
   32k context): too little context for real work, and the fast role is covered
   by a faster, stronger model. Not measured.
+- **`large`, `medium` and `small` on the desktop** (Qwen3.8 4B, 4B and 2B
+  distills, with 48k, 32k and 32k context): too little context, and too
+  unreliable. Asked for a FizzBuzz variant, `small` printed only "FIZZBUZZ",
+  `large` said 15 is divisible by 7, and `medium` was right once in two
+  attempts. No other machine's roles used these tiers, so they are gone from
+  `qcode`.
 
-The shoehorn tiers (`large`, `medium`, `small`) remain in qcode for machines
-without Strata, but no machine's roles use them any more.
+shoehorn, which fitted those tiers, budgets the KV cache as if every layer had
+full attention. Only 1 in 4 does in these models, so at 48k it reserved 3.3 GiB
+where about 0.8 was needed, which left half the desktop's card unused. Its
+`--calibrate` option measures the real use instead, but was not tried.
