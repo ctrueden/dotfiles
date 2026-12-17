@@ -12,18 +12,26 @@ their raw results are in `~/.local/state/qwen-local/{qbench,qexam}/`.
 Machines
 --------
 
-| Machine       | Hardware                      | smart                                               | fast                                          |
-|---------------|-------------------------------|-----------------------------------------------------|-----------------------------------------------|
-| MacBook (odo) | M4 Max, 128 GB unified memory | `flash-large`                                       | `qwen4-35b-low`                               |
-| Desktop       | NVIDIA RTX 3070, 8 GB VRAM    | `external` (Strata): Qwen3.8-Flash-Next-Coder IQ1_M | `external` (Strata): Qwen4-35B-A3B UD-Q4_K_XL |
+| Machine       | Hardware                      | smart                                          | fast                                     |
+|---------------|-------------------------------|------------------------------------------------|------------------------------------------|
+| MacBook (odo) | M4 Max, 128 GB unified memory | `flash-large`                                  | `qwen4-35b-low`                          |
+| Desktop       | NVIDIA RTX 3070, 8 GB VRAM    | `strata-coder`: Qwen3.8-Flash-Next-Coder IQ1_M | `strata-qwen4`: Qwen4-35B-A3B UD-Q4_K_XL |
 
 Context must be 128k: 64k proved too small for real agentic work.
 
-The `external` tier uses whichever model a separately run server has loaded
-(here Strata, at `server_url`), so on the desktop the role is picked by
-loading that model in Strata. Its smart
-model is a far smaller quant (IQ1_M, about 1.75 bits per weight) than the
-MacBook's UD-Q3_K_XL, so the two smart roles are not equivalent.
+`qcode` starts and switches the desktop's models itself, through `strata
+launch`. Switching takes about a minute, and Strata keeps serving afterwards,
+until `qcode --stop`. To measure one, load it with `qcode --tier TIER --setup`,
+then run `qbench external` or `qexam external --effort low`. The `external` tier
+remains for other servers. The desktop's smart model is a far smaller quant
+(IQ1_M, about 1.75 bits per weight) than the MacBook's UD-Q3_K_XL, so the two
+smart roles are not equivalent.
+
+`qcode` turns off Qwen Code's automatic memory. Before each prompt, it asked the
+model which saved memories were relevant, for up to 30 seconds, while the prompt
+waited, as these servers handle one request at a time. A 4B model used up the
+limit in all three sessions checked; on Strata, it cost Qwen4 1 to 3 seconds and
+Flash-Next-Coder 4 to 14.
 
 MacBook measurements (2026-12-14)
 ---------------------------------
