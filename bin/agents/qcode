@@ -37,6 +37,8 @@ Options:
   --status     Show the configured tiers and which servers are running.
   --stop       Stop the servers that qcode started, and any other that was
                started by strata launch, then exit.
+  --print-tier
+               Print the tier that --tier selects on this machine, then exit.
   --server-args
                Print the tier's llama-server arguments, one per line, then exit.
 EOF
@@ -67,6 +69,7 @@ force=
 setup=
 status=
 stop=
+print_tier=
 print_server_args=
 
 while [ $# -gt 0 ]; do
@@ -80,6 +83,7 @@ while [ $# -gt 0 ]; do
     --setup) setup=1 ;;
     --status) status=1 ;;
     --stop) stop=1 ;;
+    --print-tier) print_tier=1 ;;
     --server-args) print_server_args=1 ;;
     -h|--help) usage; exit ;;
     --) shift; break ;;
@@ -164,6 +168,10 @@ case "$tier" in
   fast) tier=$fast_tier ;;
 esac
 valid_tier "$tier" || fail "unknown tier in $config: $tier"
+if [ -n "$print_tier" ]; then
+  printf '%s\n' "$tier"
+  exit
+fi
 
 tier_repo() {
   case "$1" in

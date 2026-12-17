@@ -21,11 +21,11 @@ Context must be 128k: 64k proved too small for real agentic work.
 
 `qcode` starts and switches the desktop's models itself, through `strata
 launch`. Switching takes about a minute, and Strata keeps serving afterwards,
-until `qcode --stop`. To measure one, load it with `qcode --tier TIER --setup`,
-then run `qbench external` or `qexam external --effort low`. The `external` tier
-remains for other servers. The desktop's smart model is a far smaller quant
-(IQ1_M, about 1.75 bits per weight) than the MacBook's UD-Q3_K_XL, so the two
-smart roles are not equivalent.
+until `qcode --stop`. `qbench` and `qexam` load a tier the same way, and by
+default measure the machine's smart and fast roles. Earlier results for these
+models are named `external-MODEL`. The `external` tier remains for other servers.
+The desktop's smart model is a far smaller quant (IQ1_M, about 1.75 bits per
+weight) than the MacBook's UD-Q3_K_XL, so the two smart roles are not equivalent.
 
 `qcode` turns off Qwen Code's automatic memory. Before each prompt, it asked the
 model which saved memories were relevant, for up to 30 seconds, while the prompt

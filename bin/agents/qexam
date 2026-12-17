@@ -3,15 +3,16 @@
 """
 Measures the quality of qcode's local model tiers with one-shot exams.
 
-For each tier, launches llama-server exactly as qcode would (via qbench), or
-for the external tier uses whatever model a separately run OpenAI-compatible
-server (such as Strata) has loaded, and poses a problem from lib/qexam/<problem>/problem.md, with no one to answer
-questions. In the default agentic mode, Qwen Code works headless in an empty,
-sandboxed folder (sandbox-exec on macOS, bubblewrap on Linux), where it can write and run code until it is satisfied; in
-chat mode, one request must answer with the code. Either way, the solution is
-graded with that problem's grade.py against a hidden answer key. Records the
-score, wall-clock and token cost, and simple code metrics: source lines, ruff
-findings and cyclomatic complexity.
+For each tier, launches llama-server exactly as qcode would (via qbench), has
+qcode load the model on Strata, or for the external tier uses whatever model a
+separately run OpenAI-compatible server has loaded. Then poses a problem from
+lib/qexam/<problem>/problem.md, with no one to answer questions. In the default
+agentic mode, Qwen Code works headless in an empty, sandboxed folder
+(sandbox-exec on macOS, bubblewrap on Linux), where it can write and run code
+until it is satisfied; in chat mode, one request must answer with the code.
+Either way, the solution is graded with that problem's grade.py against a hidden
+answer key. Records the score, wall-clock and token cost, and simple code
+metrics: source lines, ruff findings and cyclomatic complexity.
 """
 
 import argparse
@@ -53,6 +54,10 @@ results_root = qbench.state_home / "qwen-local" / "qexam"
 fail, log = qbench.fail, qbench.log
 
 RUFF_RULES = "E,W,F,B,SIM,UP,C4,PERF,RET"
+
+# Reasoning effort for the Strata tiers. Note: qwen4 solved clever-roman less
+# often with high effort than with low; see docs/local-models.md.
+STRATA_EFFORT = "low"
 
 
 def extract_code(content):
@@ -360,7 +365,7 @@ def sit_agentic(target, problem, args, run_dir):
     command, env = sandboxed_qwen(run_dir)
     home, work = run_dir / "home", run_dir / "work"
     settings = qwen_settings(target["name"], target["base_url"], target["model_id"],
-                             target["context"], args.max_output, args.effort)
+                             target["context"], args.max_output, target.get("effort"))
     (home / ".qwen" / "settings.json").write_text(json.dumps(settings, indent=2))
     statement = (exams_dir / problem / "problem.md").read_text() + AGENT_SUFFIX
     env |= {
@@ -487,9 +492,9 @@ sloc, ruff, max cc: source lines, lint findings and worst cyclomatic complexity"
 def main():
     problems = sorted(p.name for p in exams_dir.iterdir() if (p / "problem.md").exists())
     parser = argparse.ArgumentParser(description="Measure the quality of qcode's local model tiers.")
-    parser.add_argument("tiers", nargs="*", default=["flash-large", "qwen4-35b-low"],
-                        help="qcode tiers to examine, or external for the model a running "
-                             "server has loaded (default: flash-large qwen4-35b-low)")
+    parser.add_argument("tiers", nargs="*", default=["smart", "fast"],
+                        help="qcode tiers or roles to examine, or external for the model a "
+                             "running server has loaded (default: smart fast)")
     parser.add_argument("--problem", default="clever-roman", choices=problems,
                         help="the exam (default: %(default)s)")
     parser.add_argument("--runs", type=int, default=3, help="answers per tier (default: 3)")
@@ -506,8 +511,9 @@ def main():
     parser.add_argument("--server-url", default="http://127.0.0.1:8080/v1",
                         help="the external tier's server (default: %(default)s)")
     parser.add_argument("--effort", choices=["low", "medium", "high"],
-                        help="the external tier's reasoning effort, sent with each request "
-                             "(default: whatever its server defaults to)")
+                        help="reasoning effort for the Strata and external tiers, sent with "
+                             "each request (default: low for Strata, else whatever the "
+                             "server defaults to)")
     parser.add_argument("--battery", type=int, nargs=2, default=[30, 80], metavar=("LOW", "HIGH"),
                         help="before each answer, if the battery is under LOW percent, "
                              "wait until it recharges to HIGH (default: 30 80; 0 0 disables)")
@@ -521,8 +527,9 @@ def main():
         report(args.report)
         return
 
-    if args.effort and set(args.tiers) != {"external"}:
-        parser.error("--effort applies only to the external tier; "
+    args.tiers = qbench.resolve_tiers(args.tiers)
+    if args.effort and any(map(qbench.uses_llama_server, args.tiers)):
+        parser.error("--effort applies only to the Strata and external tiers; "
                      "qcode sets the effort of the others")
 
     if args.mode == "agentic":
@@ -544,19 +551,21 @@ def main():
         "tiers": [],
     }
     for tier in args.tiers:
-        if tier == "external":
+        if not qbench.uses_llama_server(tier):
             if args.mode != "agentic":
-                fail("the external tier supports only agentic mode")
-            model_id, context = qbench.external_model(args.server_url)
-            name = qbench.external_name(model_id)
+                fail(f"the {tier} tier supports only agentic mode")
+            server_url, model_id, context = qbench.running_server(tier, args.server_url)
+            name = qbench.external_name(model_id) if tier == "external" else tier
             if args.effort:
                 name += f"-{args.effort}"
-            log(f"== {name}: {model_id} at {args.server_url}, {context // 1024}k context")
+            effort = args.effort or (STRATA_EFFORT if qbench.is_strata(tier) else None)
+            log(f"== {name}: {model_id} at {server_url}, {context // 1024}k context, "
+                f"{effort or 'default'} effort")
             server = contextlib.nullcontext()
-            entry = {"tier": name, "server_url": args.server_url, "model": model_id,
-                     "effort": args.effort}
-            target = {"name": name, "base_url": args.server_url, "model_id": model_id,
-                      "context": context, "metrics_port": None}
+            entry = {"tier": name, "server_url": server_url, "model": model_id,
+                     "effort": effort}
+            target = {"name": name, "base_url": server_url, "model_id": model_id,
+                      "context": context, "metrics_port": None, "effort": effort}
         else:
             log(f"== {tier}: starting llama-server on port {args.port}")
             extra_args = ["--metrics", *(["--verbose"] if args.verbose else [])]

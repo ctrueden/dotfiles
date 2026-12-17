@@ -7,9 +7,10 @@ For each tier, launches llama-server with exactly the arguments qcode uses
 (via `qcode --server-args`), on its own port so a running qcode session is
 left alone, then times a fixed set of requests: short prose and code
 prompts, and long prompts of real text from a pinned dotfiles commit.
-The external tier instead measures whatever model a separately run
-OpenAI-compatible server has loaded, if that server reports llama-server's
-timings with its responses, as Strata does.
+The Strata tiers are instead measured on the Strata server that qcode uses,
+which is left serving the last one. The external tier is whatever model a
+separately run OpenAI-compatible server has loaded, if that server reports
+llama-server's timings with its responses, as Strata does.
 
 Results go to a JSON file per run; --report summarizes one or more of them,
 e.g. from both machines side by side.
@@ -83,6 +84,42 @@ def machine_info():
     except (OSError, subprocess.TimeoutExpired, IndexError):
         pass
     return info
+
+
+# Where qcode has Strata serve its tiers.
+STRATA_URL = "http://127.0.0.1:8080/v1"
+
+
+def resolve_tiers(names):
+    """The tiers that the given names, which can be roles, select on this machine."""
+    tiers = []
+    for name in names:
+        result = subprocess.run([str(script_dir / "qcode"), "--tier", name, "--print-tier"],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            fail(result.stderr.strip() or f"qcode --print-tier failed for {name}")
+        tiers.append(result.stdout.strip())
+    return list(dict.fromkeys(tiers))
+
+
+def is_strata(tier):
+    return tier.startswith("strata-")
+
+
+def uses_llama_server(tier):
+    return tier != "external" and not is_strata(tier)
+
+
+def running_server(tier, server_url):
+    """The URL, model id and context length of the server for a Strata tier,
+    which this starts if need be, or for the external tier."""
+    if is_strata(tier):
+        log(f"== {tier}: loading it on Strata")
+        # Note: not captured, as qcode may ask before downloading the model.
+        if subprocess.run([str(script_dir / "qcode"), "--tier", tier, "--setup"]).returncode != 0:
+            fail(f"qcode --setup failed for {tier}")
+        server_url = STRATA_URL
+    return server_url, *external_model(server_url)
 
 
 def server_args(tier):
@@ -286,11 +323,11 @@ def run_case(server, prompt, max_tokens, model=None):
 
 
 def bench_tier(tier, args, corpus):
-    if tier == "external":
-        model, context = external_model(args.server_url)
-        label = external_name(model)
-        address = args.server_url.rstrip("/").removesuffix("/v1")
-        log(f"== {label}: {model} at {args.server_url}, {context // 1024}k context; warming up")
+    if not uses_llama_server(tier):
+        server_url, model, context = running_server(tier, args.server_url)
+        label = external_name(model) if tier == "external" else tier
+        address = server_url.rstrip("/").removesuffix("/v1")
+        log(f"== {label}: {model} at {server_url}, {context // 1024}k context; warming up")
         manager = contextlib.nullcontext()
     else:
         model, address = None, args.port
@@ -328,7 +365,7 @@ def bench_tier(tier, args, corpus):
         if server is None:
             return {
                 "tier": label,
-                "server_url": args.server_url,
+                "server_url": server_url,
                 "model": model,
                 "context": context,
                 "load_s": None,
@@ -383,9 +420,9 @@ def report(paths):
 
 def main():
     parser = argparse.ArgumentParser(description="Measure the speed of qcode's local model tiers.")
-    parser.add_argument("tiers", nargs="*", default=["flash-large", "qwen4-35b-low"],
-                        help="qcode tiers to measure, or external for the model a running "
-                             "server has loaded (default: flash-large qwen4-35b-low)")
+    parser.add_argument("tiers", nargs="*", default=["smart", "fast"],
+                        help="qcode tiers or roles to measure, or external for the model a "
+                             "running server has loaded (default: smart fast)")
     parser.add_argument("--cases", default=",".join([*SHORT_CASES, *LONG_CASES]),
                         help="comma-separated cases (default: %(default)s)")
     parser.add_argument("--runs", type=int, default=3, help="runs per case (default: 3)")
@@ -406,7 +443,8 @@ def main():
     unknown = [c for c in args.cases if c not in SHORT_CASES and c not in LONG_CASES]
     if unknown:
         fail(f"unknown case(s): {', '.join(unknown)}")
-    if set(args.tiers) != {"external"} and not shutil.which("llama-server"):
+    args.tiers = resolve_tiers(args.tiers)
+    if any(map(uses_llama_server, args.tiers)) and not shutil.which("llama-server"):
         fail("llama.cpp is not installed; run 'pack install --with ai' first")
 
     results_dir.mkdir(parents=True, exist_ok=True)
