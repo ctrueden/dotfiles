@@ -7,10 +7,10 @@ For each tier, launches llama-server with exactly the arguments qcode uses
 (via `qcode --server-args`), on its own port so a running qcode session is
 left alone, then times a fixed set of requests: short prose and code
 prompts, and long prompts of real text from a pinned dotfiles commit.
-The Strata tiers are instead measured on the Strata server that qcode uses,
-which is left serving the last one. The external tier is whatever model a
-separately run OpenAI-compatible server has loaded, if that server reports
-llama-server's timings with its responses, as Strata does.
+The Strata and Basalt tiers are instead measured on the server that qcode
+itself uses, which is left serving the last one. The external tier is whatever
+model a separately run OpenAI-compatible server has loaded, if that server
+reports llama-server's timings with its responses, as Strata and Basalt do.
 
 Results go to a JSON file per run; --report summarizes one or more of them,
 e.g. from both machines side by side.
@@ -86,8 +86,8 @@ def machine_info():
     return info
 
 
-# Where qcode has Strata serve its tiers.
-STRATA_URL = "http://127.0.0.1:8080/v1"
+# Where qcode has Strata and Basalt serve their tiers.
+QCODE_URL = "http://127.0.0.1:8080/v1"
 
 
 def resolve_tiers(names):
@@ -102,23 +102,23 @@ def resolve_tiers(names):
     return list(dict.fromkeys(tiers))
 
 
-def is_strata(tier):
-    return tier.startswith("strata-")
+def loads_through_qcode(tier):
+    return tier.startswith(("strata-", "basalt-"))
 
 
 def uses_llama_server(tier):
-    return tier != "external" and not is_strata(tier)
+    return tier != "external" and not loads_through_qcode(tier)
 
 
 def running_server(tier, server_url):
-    """The URL, model id and context length of the server for a Strata tier,
-    which this starts if need be, or for the external tier."""
-    if is_strata(tier):
-        log(f"== {tier}: loading it on Strata")
+    """The URL, model id and context length of the server for a Strata or
+    Basalt tier, which this starts if need be, or for the external tier."""
+    if loads_through_qcode(tier):
+        log(f"== {tier}: loading it through qcode")
         # Note: not captured, as qcode may ask before downloading the model.
         if subprocess.run([str(script_dir / "qcode"), "--tier", tier, "--setup"]).returncode != 0:
             fail(f"qcode --setup failed for {tier}")
-        server_url = STRATA_URL
+        server_url = QCODE_URL
     return server_url, *external_model(server_url)
 
 

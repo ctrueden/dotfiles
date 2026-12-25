@@ -4,12 +4,12 @@
 Measures the quality of qcode's local model tiers with one-shot exams.
 
 For each tier, launches llama-server exactly as qcode would (via qbench), has
-qcode load the model on Strata, or for the external tier uses whatever model a
-separately run OpenAI-compatible server has loaded. Then poses a problem from
-lib/qexam/<problem>/problem.md, with no one to answer questions. In the default
-agentic mode, Qwen Code works headless in an empty, sandboxed folder
-(sandbox-exec on macOS, bubblewrap on Linux), where it can write and run code
-until it is satisfied; in chat mode, one request must answer with the code.
+qcode load the model on Strata or Basalt, or for the external tier uses
+whatever model a separately run OpenAI-compatible server has loaded. Then poses
+a problem from lib/qexam/<problem>/problem.md, with no one to answer questions.
+In the default agentic mode, Qwen Code works headless in an empty, sandboxed
+folder (sandbox-exec on macOS, bubblewrap on Linux), where it can write and run
+code until it is satisfied; in chat mode, one request must answer with the code.
 Either way, the solution is graded with that problem's grade.py against a hidden
 answer key. Records the score, wall-clock and token cost, and simple code
 metrics: source lines, ruff findings and cyclomatic complexity.
@@ -55,9 +55,9 @@ fail, log = qbench.fail, qbench.log
 
 RUFF_RULES = "E,W,F,B,SIM,UP,C4,PERF,RET"
 
-# Reasoning effort for the Strata tiers. Note: qwen4 solved clever-roman less
-# often with high effort than with low; see docs/local-models.md.
-STRATA_EFFORT = "low"
+# Reasoning effort for the Strata and Basalt tiers. Note: qwen4 solved
+# clever-roman less often with high effort than with low; see docs/local-models.md.
+QCODE_EFFORT = "low"
 
 
 def extract_code(content):
@@ -511,9 +511,9 @@ def main():
     parser.add_argument("--server-url", default="http://127.0.0.1:8080/v1",
                         help="the external tier's server (default: %(default)s)")
     parser.add_argument("--effort", choices=["low", "medium", "high"],
-                        help="reasoning effort for the Strata and external tiers, sent with "
-                             "each request (default: low for Strata, else whatever the "
-                             "server defaults to)")
+                        help="reasoning effort for the Strata, Basalt and external "
+                             "tiers, sent with each request (default: low for Strata and "
+                             "Basalt, else whatever the server defaults to)")
     parser.add_argument("--battery", type=int, nargs=2, default=[30, 80], metavar=("LOW", "HIGH"),
                         help="before each answer, if the battery is under LOW percent, "
                              "wait until it recharges to HIGH (default: 30 80; 0 0 disables)")
@@ -529,7 +529,7 @@ def main():
 
     args.tiers = qbench.resolve_tiers(args.tiers)
     if args.effort and any(map(qbench.uses_llama_server, args.tiers)):
-        parser.error("--effort applies only to the Strata and external tiers; "
+        parser.error("--effort applies only to the Strata, Basalt and external tiers; "
                      "qcode sets the effort of the others")
 
     if args.mode == "agentic":
@@ -558,7 +558,7 @@ def main():
             name = qbench.external_name(model_id) if tier == "external" else tier
             if args.effort:
                 name += f"-{args.effort}"
-            effort = args.effort or (STRATA_EFFORT if qbench.is_strata(tier) else None)
+            effort = args.effort or (QCODE_EFFORT if qbench.loads_through_qcode(tier) else None)
             log(f"== {name}: {model_id} at {server_url}, {context // 1024}k context, "
                 f"{effort or 'default'} effort")
             server = contextlib.nullcontext()

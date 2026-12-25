@@ -1,7 +1,8 @@
 #!/bin/sh
 
 # Runs Qwen Code or OpenCode against a local Qwen model, served by llama-server
-# from a pinned, pre-quantized download, by Strata, or by a separately run server.
+# from a pinned, pre-quantized download, by Strata, by Basalt, or by a separately
+# run server.
 
 set -eu
 
@@ -24,6 +25,13 @@ Options:
                  strata-coder  Qwen3.8-Flash-Next-Coder, IQ1_M, on Strata (128k)
                  strata-qwen4  Qwen4-35B-A3B, UD-Q4_K_XL, on Strata, low
                                reasoning effort (128k)
+                 basalt-coder  The strata-coder model, on Basalt (128k)
+                 basalt-qwen4  The strata-qwen4 model, on Basalt (128k)
+                               Basalt is faster than Strata, but leaves less
+                               memory for other programs. Its model packs are
+                               read from basalt_packs in the config (default
+                               ~/.local/share/basalt); docs/local-models.md
+                               says how to make them.
                  external      A model on an OpenAI-compatible server run
                                separately. qcode launches nothing; it uses
                                server_url from the config (default
@@ -38,8 +46,9 @@ Options:
                OpenCode can use only the local model, not any cloud ones.
   -y, --yes    Do not ask before downloading missing models.
   --force      Allow another qcode session to use the same server.
-  --setup      Download missing models, then exit. For a Strata tier, also
-               leave Strata serving it, e.g. for qbench or qexam to measure.
+  --setup      Download missing models, then exit. For a Strata or Basalt
+               tier, also leave it being served, e.g. for qbench or qexam to
+               measure.
   --status     Show the configured tiers and which servers are running.
   --stop       Stop the servers that qcode started, and any other that was
                started by strata launch, then exit.
@@ -68,6 +77,7 @@ pid_file="$state_dir/llama-server.pid"
 model_file="$state_dir/llama-server.model"
 log_file="$state_dir/llama-server.log"
 strata_log="$state_dir/strata-launch.log"
+basalt_log="$state_dir/basalt.log"
 port=8080
 tier=smart
 harness=${QCODE_HARNESS:-qwen}
@@ -110,7 +120,8 @@ esac
 
 valid_tier() {
   case "$1" in
-    flash-large|qwen4-35b-low|strata-coder|strata-qwen4|external) return 0 ;;
+    flash-large|qwen4-35b-low|strata-coder|strata-qwen4|basalt-coder|basalt-qwen4|external)
+      return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -180,6 +191,7 @@ default_settings() {
   : "${server_url:=http://127.0.0.1:8080/v1}"
   : "${server_model:=}"
   : "${server_context:=}"
+  : "${basalt_packs:=$data_home/basalt}"
 }
 
 # Note: the config is optional shell code that sets any of the variables above.
@@ -385,12 +397,19 @@ server_args() { # tier
   printf '%s\n' --alias "dotfiles-local-llama-$1"
 }
 
+# Identifies what the server that qcode started has loaded, or should have.
+server_key() { # tier
+  if is_basalt_tier "$1"; then
+    printf '%s\n' "$1:$(basalt_pack "$1"):$tier_context"
+  else
+    printf '%s\n' "$1:$(tier_model "$1"):$tier_context"
+  fi
+}
+
 start_server() {
   has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
-  requested_model=$(tier_model "$tier")
-  server_key="$tier:$requested_model:$tier_context"
   if test -f "$pid_file" && test -f "$model_file" &&
-    test "$(cat "$model_file")" = "$server_key" && server_healthy
+    test "$(cat "$model_file")" = "$(server_key "$tier")" && server_healthy
   then
     return
   fi
@@ -414,7 +433,7 @@ start_server() {
   llama-server "$@" --host 127.0.0.1 --port "$port" > "$log_file" 2>&1 &
   server_pid=$!
   printf '%s\n' "$server_pid" > "$pid_file"
-  printf '%s\n' "$server_key" > "$model_file"
+  server_key "$tier" > "$model_file"
 
   waited=0
   while ! server_healthy; do
@@ -479,6 +498,7 @@ opencode_settings() { # context base_url model_id name
   node - "$tier" "$@" <<'EOF'
 const [tier, context, baseURL, id, name] = process.argv.slice(2);
 const strata = tier.startsWith('strata-');
+const basalt = tier.startsWith('basalt-');
 const model = {
   name,
   type: 'chat',
@@ -491,12 +511,12 @@ const model = {
   limit: { context: Number(context), input: Number(context) - 4096, output: 16384 },
 };
 // Note: the llama-server tiers set the effort in the server's arguments.
-if (strata || tier === 'external') {
+if (strata || basalt || tier === 'external') {
   const effort = ['low', 'medium', 'high'];
   model.capabilities.reasoning = { supported: true, effort, toggle: true };
   model.variants = effort.map(e => ({ id: e, settings: { reasoningEffort: e } }));
 }
-if (strata) model.settings = { reasoningEffort: 'low' };
+if (strata || basalt) model.settings = { reasoningEffort: 'low' };
 // Note: reading a long prompt can outlast the default timeouts of 5 minutes.
 const timeout = 1200000;
 console.log(JSON.stringify({
@@ -587,6 +607,74 @@ console.log(engine_missing ? "unknown" : gb);
     fail "Strata is not serving $(strata_model_id "$1"); see $strata_log"
 }
 
+is_basalt_tier() {
+  case "$1" in basalt-*) return 0 ;; *) return 1 ;; esac
+}
+
+basalt_pack() { # tier
+  case "$1" in
+    basalt-coder) printf '%s\n' "$basalt_packs/Qwen3.8-FN-Coder-IQ1_M.basalt" ;;
+    basalt-qwen4) printf '%s\n' "$basalt_packs/Qwen4-35B-A3B-UD-Q4_K_XL.basalt" ;;
+  esac
+}
+
+# Which experts to place on the GPU first. Note: Basalt ships no such profile
+# for the Coder, whose layers have half as many experts, and needs one to start.
+basalt_profile="$basalt_packs/qwen4exp-48x256.prof"
+
+basalt_installed() { # tier
+  test -f "$(basalt_pack "$1")" || return 1
+  test "$1" != basalt-coder || test -f "$basalt_profile"
+}
+
+basalt_ready() {
+  # Note: Basalt reports itself healthy while it is still loading the model.
+  curl -fs --connect-timeout 1 --max-time 2 "http://127.0.0.1:$port/health" 2>/dev/null |
+    grep -q '"loaded": *true'
+}
+
+# Gets Basalt serving a tier's model, replacing whatever qcode or Strata serves.
+start_basalt() { # tier
+  has basalt || fail "Basalt is not installed; run 'pack install --with ai' first"
+  basalt_installed "$1" ||
+    fail "$1 has no model pack in $basalt_packs; see docs/local-models.md"
+  if test -f "$pid_file" && test -f "$model_file" &&
+    test "$(cat "$model_file")" = "$(server_key "$1")" && basalt_ready
+  then
+    return
+  fi
+
+  stop_managed_server
+  test -z "$(strata_serving)" || strata launch --stop >&2
+  ! server_healthy || fail "port $port is in use by a server not managed by qcode"
+
+  mkdir -p "$state_dir"
+  printf 'qcode: starting %s\n' "$1" >&2
+  basalt_tier=$1
+  # Note: keeping most of the KV cache in RAM, and only 200 MiB of VRAM spare, is
+  # what fits 128k of context on an 8 GB card. The effort is only the default;
+  # Qwen Code sends any that was chosen in it.
+  set -- --model "$(basalt_pack "$1")" --alias "$1" --host 127.0.0.1 --port "$port" \
+    --max-context "$tier_context" --kv int8 --kv-resident 20480 \
+    --vram-reserve-mib 200 --drafter mtp --reasoning-effort low
+  test "$basalt_tier" != basalt-coder || set -- "$@" --expert-profile "$basalt_profile"
+  # Note: Basalt handles SIGINT itself, so without its own session, a Ctrl+C
+  # meant for the harness would stop it.
+  setsid basalt serve "$@" > "$basalt_log" 2>&1 < /dev/null &
+  server_pid=$!
+  printf '%s\n' "$server_pid" > "$pid_file"
+  server_key "$basalt_tier" > "$model_file"
+
+  waited=0
+  while ! basalt_ready; do
+    kill -0 "$server_pid" 2>/dev/null ||
+      { grep error "$basalt_log" >&2 || true; fail "Basalt exited; see $basalt_log"; }
+    waited=$((waited + 1))
+    test "$waited" -lt 180 || fail "Basalt did not become ready; see $basalt_log"
+    sleep 1
+  done
+}
+
 # Prints the external server's model id and context length, one per line:
 # server_model, or else the first model the server reports as loaded (every
 # listed model, for servers that report no status); and server_context, or
@@ -630,6 +718,14 @@ show_status() {
     printf '%-15s %3sk %s on Strata\n' "$requested_tier:" \
       "$((tier_context / 1024))" "$(strata_model_id "$requested_tier")"
   done
+  for requested_tier in basalt-coder basalt-qwen4; do
+    if basalt_installed "$requested_tier"; then
+      printf '%-15s %3sk %s\n' "$requested_tier:" \
+        "$((tier_context / 1024))" "$(basalt_pack "$requested_tier")"
+    else
+      printf '%-15s %3sk no model pack\n' "$requested_tier:" "$((tier_context / 1024))"
+    fi
+  done
   for requested_tier in flash-large qwen4-35b-low; do
     if downloads_installed "$requested_tier"; then
       printf '%-15s %3sk %s\n' "$requested_tier:" \
@@ -640,9 +736,9 @@ show_status() {
     fi
   done
   if test -f "$pid_file" && server_healthy; then
-    printf 'llama-server: running (PID %s, %s)\n' "$(cat "$pid_file")" "$(cat "$model_file")"
+    printf 'qcode server: running (PID %s, %s)\n' "$(cat "$pid_file")" "$(cat "$model_file")"
   else
-    printf 'llama-server: stopped\n'
+    printf 'qcode server: stopped\n'
   fi
   if has strata; then
     serving=$(strata_serving)
@@ -709,17 +805,21 @@ if [ "$tier" = external ]; then
   exit
 fi
 
+uses_llama_server() { # tier
+  ! is_strata_tier "$1" && ! is_basalt_tier "$1"
+}
+
 if [ -n "$print_server_args" ]; then
-  ! is_strata_tier "$tier" || fail "Strata serves $tier, not llama-server"
+  uses_llama_server "$tier" || fail "$tier is not served by llama-server"
   has llama-server || fail "llama.cpp is not installed; run 'pack install --with ai' first"
   downloads_installed "$tier" || fail "$tier is not installed; run 'qcode --tier $tier --setup'"
   server_args "$tier"
   exit
 fi
 
-is_strata_tier "$tier" || download_models "$tier"
-if [ -n "$setup" ] && ! is_strata_tier "$tier"; then
-  exit
+if uses_llama_server "$tier"; then
+  download_models "$tier"
+  test -z "$setup" || exit 0
 fi
 
 # Succeeds if the server that the tier needs is already running its model.
@@ -728,7 +828,7 @@ tier_loaded() {
     test "$(strata_serving)" = "$(strata_model_id "$tier")"
   else
     test -f "$model_file" &&
-      test "$(cat "$model_file")" = "$tier:$(tier_model "$tier"):$tier_context"
+      test "$(cat "$model_file")" = "$(server_key "$tier")"
   fi
 }
 
@@ -771,6 +871,13 @@ if is_strata_tier "$tier"; then
   test -z "$setup" || exit 0
   model_id=$(strata_model_id "$tier")
   run_harness "$tier_context" "http://127.0.0.1:$port/v1" "$model_id" "Strata $model_id" "$@"
+  exit
+fi
+
+if is_basalt_tier "$tier"; then
+  start_basalt "$tier"
+  test -z "$setup" || exit 0
+  run_harness "$tier_context" "http://127.0.0.1:$port/v1" "$tier" "Basalt $tier" "$@"
   exit
 fi
 
