@@ -181,6 +181,7 @@ brew|scoop:ollama
 uv:oterm  replaces=brew:oterm  python=3.14  # pyyaml has no 3.15 wheels for Windows yet.
 brew:notactuallytreyanastasio/shoehorn/shoehorn | custom:shoehorn
 brew|custom:llama.cpp
+custom:basalt
 brew|custom:qwen-code
 custom:bubblewrap  # for sandboxing agents, e.g. in qexam
 #scoop:codex | npm:@openai/codex

@@ -1,0 +1,52 @@
+#!/bin/sh
+
+# Installs the pinned Basalt-Ampere release, an engine for running MoE models
+# partly on an NVIDIA GPU, into ~/.local/opt, and a launcher for it into
+# ~/.local/bin. qcode's basalt tiers use it; docs/local-models.md says how to
+# make the model packs that it needs.
+#
+# Requires uv, and at run time the llama.cpp package, for its CUDA libraries.
+#
+# Platforms: linux
+#
+# With --check, reports via exit code whether the pinned version is installed.
+
+. "${DOTFILES:?}/lib/download.sh"
+
+ver=v0.11.0-ampere.2
+sha=478b5d7ea9297a4dfe5d0e8d5ae286961fc1cf497cfa50ff0f82103a18b8b525
+
+case "$(uname)-$(uname -m)" in
+  Linux-x86_64) name="basalt-$ver-linux-x64" ;;
+  *)
+    echo "Unsupported platform for Basalt: $(uname) $(uname -m)" >&2
+    exit 1 ;;
+esac
+
+dir="$HOME/.local/opt/$name"
+launcher="$HOME/.local/bin/basalt"
+
+if [ "${1:-}" = --check ]; then
+  test -x "$dir/bin/basalt" && test -x "$dir/.venv/bin/python" &&
+  grep -qF "$dir/bin/basalt" "$launcher" 2>/dev/null
+  exit
+fi
+
+command -v uv >/dev/null || { echo "Basalt needs uv" >&2; exit 1; }
+
+download_verified \
+  "https://github.com/dunkman/Basalt-Ampere/releases/download/$ver/$name.tar.gz" "$sha" &&
+rm -rf "$dir" && mkdir -p "$dir" "$HOME/.local/bin" &&
+tar -xzf "$downloaded" -C "$dir" --strip-components=1 &&
+(cd "$dir" && uv sync --quiet --locked) || exit 1
+
+# Note: the release lacks cuBLAS, so the launcher borrows llama.cpp's. It looks
+# that up on each run, as the folder's name changes with llama.cpp's version.
+rm -f "$launcher"
+cat > "$launcher" <<LAUNCHER
+#!/bin/sh
+llama=\$(readlink "\$HOME/.local/bin/llama-server") &&
+  export LD_LIBRARY_PATH="\${llama%/*}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$dir/bin/basalt" "\$@"
+LAUNCHER
+chmod +x "$launcher"
