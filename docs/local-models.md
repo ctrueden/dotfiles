@@ -21,9 +21,11 @@ Context must be 128k: 64k proved too small for real agentic work.
 
 `qcode` starts and switches the desktop's models itself, through `strata
 launch`. Switching takes about a minute, and Strata keeps serving afterwards,
-until `qcode --stop`. `qbench` and `qexam` load a tier the same way, and by
-default measure the machine's smart and fast roles. Earlier results for these
-models are named `external-MODEL`. The `external` tier remains for other servers.
+until `qcode --stop`. The same two models are also available on Basalt, as
+`basalt-coder` and `basalt-qwen4`, described [below](#basalt-2026-12-25).
+`qbench` and `qexam` load a tier the same way, and by default measure the
+machine's smart and fast roles. Earlier results for these models are named
+`external-MODEL`. The `external` tier remains for other servers.
 The desktop's smart model is a far smaller quant (IQ1_M, about 1.75 bits per
 weight) than the MacBook's UD-Q3_K_XL, so the two smart roles are not equivalent.
 
@@ -143,6 +145,135 @@ Notes on those runs:
   `model.preferences` in `~/.qwen/settings.json`, and `qcode` preserves it.
   `qexam` runs Qwen Code in an empty home folder without that setting, so the
   low attempts used `qexam external --effort low` instead.
+
+Basalt (2026-12-25)
+-------------------
+
+[Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) is another engine for
+MoE models too big for the GPU. `qcode` offers it on the desktop as
+`basalt-coder` and `basalt-qwen4`. The roles stay on Strata until Basalt has
+proved itself in daily use; to switch, set `smart_tier=basalt-coder` or
+`fast_tier=basalt-qwen4` in `~/.config/qwen-local/config`.
+
+Speed at 128k context, with no other big programs open, median of 3. Strata was
+measured again the same night, as `qcode` launches it, since its engines (0.1.91
+for the Coder, 0.1.94 for Qwen4) were newer than in the table above:
+
+| Tier         | gen prose | gen code | gen 100k | prompt 4k | prompt 32k | prompt 100k | first token 100k |
+|--------------|----------:|---------:|---------:|----------:|-----------:|------------:|-----------------:|
+| strata-qwen4 |        78 |       79 |       74 |      1785 |       2498 |        2361 |             47 s |
+| basalt-qwen4 |        89 |       79 |       83 |      3270 |       4258 |        4146 |             27 s |
+| strata-coder |        25 |       25 |       24 |       607 |        686 |         663 |            168 s |
+| basalt-coder |        35 |       35 |       32 |       778 |       1140 |        1035 |            107 s |
+
+Quality: `clever-roman` as above, at low effort, 3 attempts each:
+
+| Tier         | Fully correct | Minutes | Tokens | Lint findings | gen tok/s in the exam |
+|--------------|--------------:|--------:|-------:|--------------:|----------------------:|
+| strata-qwen4 |           3/3 |    20.7 |    86k |          56.7 |                    77 |
+| basalt-qwen4 |           3/3 |    15.7 |    50k |           1.0 |                    87 |
+| strata-coder |           3/3 |    45.9 |    47k |           2.3 |                    26 |
+| basalt-coder |           3/3 |    26.7 |    38k |           0.3 |                    33 |
+
+Notes on those runs:
+
+- Three attempts would show a badly broken engine, not a small difference in
+  quality. The minutes, tokens and lint findings also vary too much between
+  attempts to compare engines by.
+- One strata-coder attempt ran into the 60-minute limit, but the solution it had
+  saved was already correct.
+- Several Basalt settings were tried, but Strata was not tuned, so the gap may
+  overstate Basalt's lead.
+- Qwen Code asks for up to 32,000 tokens per response, then 64,000 if one is cut
+  off. It does not send the `maxOutputTokens` of 4096 that `qcode` and `qexam`
+  configure.
+- Basalt ends a response's thinking early enough to leave room for an answer,
+  which it did once here, after 24k tokens. That may help with Qwen4's habit of
+  ending its turn while still thinking.
+
+Memory is the price of the speed:
+
+- Basalt leaves only about 300 MiB of VRAM free, so other programs that use the
+  GPU may slow it down or make it fail.
+- It locks the experts in RAM, where Strata leaves the Coder's to the page
+  cache: with the Coder loaded, 6 GiB of RAM was available, against 24 GiB on
+  Strata. In one short test with other programs open, Qwen4 ran at 55 tok/s, as
+  some experts had to be read from disk.
+- The Coder never fits entirely, so it suffers first: with 27 GiB of RAM
+  available before loading rather than 30, it read 4k prompts at about 500 tok/s
+  and generated 28 to 35. Qwen4 still fit, and barely slowed down.
+
+Why `qcode` uses the settings it does, from single short runs on the Coder
+unless noted:
+
+- `--kv-resident 20480 --vram-reserve-mib 200` keeps most of the KV cache in RAM
+  and spends the VRAM on experts. By default, there was room for only 89k tokens
+  of context. With just the smaller reserve, 125k fit, but a 100k prompt was
+  read at 466 tok/s, against 1111 with both. On Qwen4, the defaults fit 128k and
+  were about as fast up to 32k, but slower at 100k (3538 tok/s).
+- `--mmap-experts`, which uses the page cache as Strata does, read a 4k prompt
+  at 259 tok/s, against 667 without it.
+- `--drafter mtp`: on Qwen4, `dflash2` was no faster. The Coder has only MTP.
+
+### Making the model packs
+
+`pack install --with ai` installs the engine, but Basalt needs models in its own
+format, converted here from the files that Strata downloaded. The packs take 101
+GB. `qcode` looks for them in `~/.local/share/basalt`, or in `basalt_packs` from
+`~/.config/qwen-local/config`. Keep them on an NVMe drive, as Basalt reads from
+them while running.
+
+The converter is only in the source tree, not in the release:
+
+```shell
+git clone --branch v0.11.0-ampere.2 https://github.com/dunkman/Basalt-Ampere
+cd Basalt-Ampere
+convert() {
+  script=$1
+  shift
+  ~/.local/opt/basalt-v0.11.0-ampere.2-linux-x64/.venv/bin/python "tools/convert/$script" "$@"
+}
+strata=~/Games/ai/strata
+packs=~/Games/ai/basalt
+```
+
+For Qwen4, the converter leaves out the GGUF's own MTP layer, so that is fetched
+separately. `--compat-bf16` is required; it rounds some Q8_0 weights to BF16:
+
+```shell
+convert mtp_fetch.py inventory --repo Qwen/Qwen4-35B-A3B --hidden 2048 --out $packs/qwen4-mtp
+convert mtp_fetch.py fetch --repo Qwen/Qwen4-35B-A3B --hidden 2048 --out $packs/qwen4-mtp
+python3 - data/draft-vocab/qwen4-mtp.txt $packs/qwen4-draft-vocab.bin <<'EOF'
+import array, sys
+lines = [l for l in open(sys.argv[1]) if not l.startswith("#")]
+ids = array.array("i", [int(x) for l in lines for x in l.split()])
+open(sys.argv[2], "wb").write(ids.tobytes())
+EOF
+model=$strata/Models/qwen4-35b-a3b
+convert convert.py --gguf $model/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --mmproj $model/mmproj-BF16.gguf --compat-bf16 --mtp-source $packs/qwen4-mtp \
+  --draft-vocab $packs/qwen4-draft-vocab.bin --name "Qwen4-35B-A3B UD-Q4_K_XL" \
+  --out $packs/Qwen4-35B-A3B-UD-Q4_K_XL.basalt
+```
+
+The Coder uses the MTP layer that Strata prepared:
+
+```shell
+convert convert.py \
+  --gguf $strata/Models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf \
+  --mmproj $strata/Models/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --mtp-source $strata/mtp --mtp-dense $strata/mtp/rt/dense.bin \
+  --draft-vocab $strata/mtp/rt/draft_vocab.bin --name "Qwen3.8-Flash-Next-Coder IQ1_M" \
+  --out $packs/Qwen3.8-FN-Coder-IQ1_M.basalt
+```
+
+It also needs a profile of which experts to place on the GPU first, which Basalt
+lacks for this model. Strata's has the same format after a 4-byte marker:
+
+```shell
+profile=$(ls ~/.local/share/strata/components/control/*/data/expert-profile-coder.bin | sort -V | tail -1)
+tail -c +5 "$profile" > $packs/qwen4exp-48x256.prof
+```
 
 Dropped
 -------
