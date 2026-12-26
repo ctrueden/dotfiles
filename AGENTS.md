@@ -35,6 +35,11 @@ Maintained orgs: scijava, imglib, scifio, apposed, imagej, fiji, trackmate, trak
 **Shell**: POSIX-compatible `.sh` unless zsh-specific (`.zsh`) or bash-specific (`.bash`).
 See `$DOTFILES/plugins/AGENTS.md` for dotfiles plugin conventions.
 
+**Zsh commands**: Your shell tool likely runs zsh, not bash. Single-quote arguments
+unless they need expansion: an unmatched glob (`--include=*.x`, `foo[0]`) aborts the
+whole command, and a leading `=word` expands to a command path. `$var` does not
+word-split; use an array or `${=var}`. Never assign to `status` or `path`.
+
 ## Git
 
 - Disclose agent use with an `Assisted-by` commit trailer (not `Co-Authored-By`)
