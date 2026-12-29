@@ -39,6 +39,8 @@ See `$DOTFILES/plugins/AGENTS.md` for dotfiles plugin conventions.
 unless they need expansion: an unmatched glob (`--include=*.x`, `foo[0]`) aborts the
 whole command, and a leading `=word` expands to a command path. `$var` does not
 word-split; use an array or `${=var}`. Never assign to `status` or `path`.
+Many one-letter names are aliases here, so define helper functions with longer names,
+e.g. `function foo { ... }`, because `foo() { ... }` fails if `foo` is an alias.
 
 ## Git
 
