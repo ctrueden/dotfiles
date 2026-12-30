@@ -1,0 +1,7 @@
+# Image.sc repositories
+
+[code/image-sc/ops-index]
+checkout = git clone git@github.com:image-sc/ops-index
+
+[code/image-sc/search-image-sc]
+checkout = git clone git@github.com:image-sc/search-image-sc
