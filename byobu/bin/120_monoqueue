@@ -4,20 +4,31 @@
 #
 # Shows how many alerts there are (⚠), such as a failing monoqueue source,
 # and how many items are due within a day or overdue (⏰); or ⚠stale when
-# the queue has not been updated for 3 hours, i.e. updates are not running.
-# Shows nothing when all is well. Press prefix Q to open the queue.
+# the status is over 3 hours old, i.e. updates are not running on the hub,
+# or the hub is unreachable from here. Shows nothing when all is well.
+# Press prefix Q to open the queue.
 #
-# Note: The monoqueue hub, where "mq up" runs, has the status locally;
-# other machines fetch it from the hub ($MONOQUEUE_HUB, default worf).
+# The hub is the one machine that runs "mq up". To enable this widget, write
+# the hub's ssh destination to ~/.config/dotfiles/monoqueue-hub, on the hub
+# itself too; without that file, the widget does nothing.
+#
+# Note: The hub reads its own status; other machines fetch the hub's, ignoring
+# any local monoqueue data, which may be left over from past use.
 # Fetching prints the previous result and refreshes it in the background,
 # so a slow or offline network never stalls the status bar.
 
+hub=
+read -r hub 2>/dev/null < "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/monoqueue-hub"
+test -n "$hub" || exit 0
+
+host="$(uname -n)"
+hubhost="${hub#*@}"
 status="$HOME/.local/share/monoqueue/status"
-if [ ! -f "$status" ]; then
+if [ "${host%%.*}" != "${hubhost%%.*}" ]; then
   cache="${XDG_CACHE_HOME:-$HOME/.cache}/byobu/monoqueue"
   mkdir -p "$(dirname "$cache")"
   (
-    ssh -o BatchMode=yes -o ConnectTimeout=5 "${MONOQUEUE_HUB:-worf}" \
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$hub" \
       cat .local/share/monoqueue/status > "$cache.tmp" &&
     mv "$cache.tmp" "$cache"
   ) </dev/null >/dev/null 2>&1 &

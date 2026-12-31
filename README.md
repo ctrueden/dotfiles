@@ -68,6 +68,8 @@ What does this configuration include?
     -   Prefix + h opens the current pane's full scrollback in your editor.
     -   Custom status bar widgets for monitoring [monoqueue] tasks
         and for flagging local repositories with unpushed changes.
+        The monoqueue one is off unless `~/.config/dotfiles/monoqueue-hub`
+        names the machine that runs `mq up`, as an ssh destination.
     -   Where byobu is missing, plain tmux (over SSH) and [psmux] (on Windows)
         read the same [tmux.conf](tmux/tmux.conf), plus byobu's main function
         keys from [fkeys.conf](tmux/fkeys.conf).
